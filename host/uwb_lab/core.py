@@ -222,6 +222,7 @@ class LabState:
         self.malformed_lines = 0
         self.sequence_gaps = 0
         self.last_sequence: int | None = None
+        self.last_board: int | None = None
         self.last_diag: dict[str, Any] | None = None
         self.recent_ignored: deque[str] = deque(maxlen=5)
         self.last_sample_monotonic: float | None = None
@@ -255,9 +256,15 @@ class LabState:
         if sample["v"] == 2:
             sample.update(derive_diagnostics(sample))
         sequence = sample["seq"]
-        if self.last_sequence is not None and sequence > self.last_sequence + 1:
+        # A different initiator numbers its own exchanges, so a swap is not a gap.
+        if (
+            self.last_board == sample["board"]
+            and self.last_sequence is not None
+            and (sequence > self.last_sequence + 1)
+        ):
             self.sequence_gaps += sequence - self.last_sequence - 1
         self.last_sequence = sequence
+        self.last_board = sample["board"]
         self.total_samples += 1
         self.last_sample_monotonic = time.monotonic()
 

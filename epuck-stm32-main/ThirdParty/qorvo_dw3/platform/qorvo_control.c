@@ -83,6 +83,14 @@ static void command(void)
             if (qorvo_control_resume()) state.running = true;
             else error = "resume_failed";
         }
+    } else if (!strcmp(words[2], "ROLE") && count == 4) {
+        bool responder = !strcmp(words[3], "RX");
+        if (!responder && strcmp(words[3], "TX")) error = "invalid_config";
+        else if (state.running) error = "must_pause";
+        else {
+            qorvo_control_set_role(responder);
+            rx_role = responder;
+        }
     } else if (!strcmp(words[2], "DIAG") && count == 4) {
         uint32_t flags = 0;
         if (!strcmp(words[3], "OFF")) qorvo_diag_set(0, false);

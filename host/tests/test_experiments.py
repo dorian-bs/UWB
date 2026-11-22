@@ -252,3 +252,75 @@ def test_sample_yield_compares_recorded_samples_with_the_configured_rate():
     assert sample_yield_pct(batch, runs[:1]) == pytest.approx(50)
     assert sample_yield_pct(batch, runs) == pytest.approx(75)
     assert sample_yield_pct({}, runs) is None
+
+
+def direction_runner(tmp_path):
+    from uwb_lab.experiments import BatchRunner
+
+    clock = [0.0]
+    current = ["forward"]
+
+    async def swap():
+        current[0] = "reverse" if current[0] == "forward" else "forward"
+        return current[0]
+
+    state = LabState()
+    prior = state.set_prior({"mode": "distance", "distance_m": 2.0})
+    runner = BatchRunner(
+        tmp_path, SessionRecorder(tmp_path), clock=lambda: clock[0], direction=lambda: current[0], swap=swap
+    )
+    return runner, clock, prior, current
+
+
+def test_alternate_runs_swap_direction_between_runs(tmp_path):
+    import asyncio
+
+    from uwb_lab.experiments import BatchInput
+
+    runner, clock, prior, current = direction_runner(tmp_path)
+    runner.start(
+        BatchInput(duration_s=10, run_count=3, interval_s=0, alternate_runs=True),
+        source="demo",
+        prior=prior,
+        radio_snapshot=None,
+    )
+    seen = []
+    for seq in range(1, 4):
+        asyncio.run(runner._change_direction())
+        assert runner.phase == "recording"
+        runner.record_sample(sample(seq) | {"direction": current[0]})
+        seen.append(current[0])
+        clock[0] += 10
+        runner.advance()
+        runner.advance()
+    assert seen == ["forward", "reverse", "forward"]
+    saved = runner.load_batch(runner.status()["batch_id"])
+    assert [run["direction"] for run in saved["runs"]] == ["forward", "reverse", "forward"]
+
+
+def test_bidirectional_run_swaps_in_run_and_summarises_each_direction(tmp_path):
+    import asyncio
+
+    from uwb_lab.experiments import BatchInput
+
+    runner, clock, prior, current = direction_runner(tmp_path)
+    runner.start(
+        BatchInput(duration_s=60, run_count=1, bidirectional=True, swap_every_s=10),
+        source="demo",
+        prior=prior,
+        radio_snapshot=None,
+    )
+    for seq in range(5):
+        runner.record_sample(sample(seq + 1) | {"direction": current[0], "corrected_m": 2.10})
+    clock[0] = 10
+    asyncio.run(runner._change_direction())
+    for seq in range(5):
+        runner.record_sample(sample(seq + 10) | {"direction": current[0], "corrected_m": 2.00})
+    run = runner.meta["runs"][0]
+    assert run["swaps"] == 1
+    assert run["direction_summaries"]["forward"]["corrected_m"]["bias_m"] == pytest.approx(0.10)
+    assert run["direction_summaries"]["reverse"]["corrected_m"]["bias_m"] == pytest.approx(0.0)
+    assert run["direction_offset_m"] == pytest.approx(0.10)
+    clock[0] = 56  # too close to the end for another swap
+    asyncio.run(runner._change_direction())
+    assert run["swaps"] == 1

@@ -7,15 +7,18 @@ const {
   resultMatches, chartBounds, validateAnalysisPreferences, formatAnalysisValue, analysisCardSummary,
   analysisSourceSummary, analysisLegendLabels, comparisonMetricRows, overlaySeries, colorWithAlpha,
   comparisonDeltaClass, comparisonMetricTiles, comparisonLegendLabels,
-  plotBounds, logTicks, niceTicks, heatColor, drawAnalysisChart, spectrumComparison, spectrogramComparison, acfComparison,
+  plotBounds, logTicks, niceTicks, heatColor, drawAnalysisChart, spectrumComparison, formatMetric, spectrogramComparison, acfComparison,
 } = require("../uwb_lab/static/analysis.js");
 
 test("experiment inputs preserve duration, integer repetitions and interval", () => {
   assert.deepEqual(experimentPayload({
     name: "LOS", notes: "", duration_s: "10", run_count: "3", interval_s: "2",
-    start_delay_s: "3", manual_start: "on",
-  }), { name: "LOS", notes: "", duration_s: 10, run_count: 3, interval_s: 2, start_delay_s: 3, manual_start: true });
-  for (const fields of [{duration_s: ""}, {run_count: "1.5"}, {interval_s: "-1"}, {start_delay_s: "-1"}]) {
+    start_delay_s: "3", manual_start: "on", bidirectional: "on", swap_every_s: "20",
+  }), {
+    name: "LOS", notes: "", duration_s: 10, run_count: 3, interval_s: 2, start_delay_s: 3, manual_start: true,
+    bidirectional: true, swap_every_s: 20, alternate_runs: false,
+  });
+  for (const fields of [{duration_s: ""}, {run_count: "1.5"}, {interval_s: "-1"}, {start_delay_s: "-1"}, {swap_every_s: "2"}]) {
     assert.throws(() => experimentPayload({name: "", duration_s: "10", run_count: "3", interval_s: "2", start_delay_s: "0", ...fields}));
   }
   assert.equal(experimentLocked({active: true, phase: "interval"}), true);
@@ -128,6 +131,17 @@ test("comparison overlay can include fitted curves when requested", () => {
   const laplace = series.find((curve) => curve.label === "Laplace (B)").x;
   gaussian.forEach((value, index) => assert.ok(Math.abs(value - [0, 1][index]) < 1e-9));
   laplace.forEach((value, index) => assert.ok(Math.abs(value - [0, 1][index]) < 1e-9));
+});
+
+test("comparison overlay can center each batch on its histogram mean", () => {
+  const series = overlaySeries(
+    [{label: "Empirical density", style: "bars", x: [0, 1, 2], y: [1, 2, 1]}, {label: "Gaussian", style: "line", x: [0, 2], y: [1, 1]}],
+    [{label: "Empirical density", style: "bars", x: [10, 11, 12], y: [1, 2, 1]}, {label: "Laplace", style: "line", x: [10, 12], y: [1, 1]}],
+    "A", "B", true, true
+  );
+  assert.deepEqual(series.find((curve) => curve.label === "Empirical density (A)").x, [-1, 0, 1]);
+  assert.deepEqual(series.find((curve) => curve.label === "Empirical density (B)").x, [-1, 0, 1]);
+  assert.deepEqual(series.find((curve) => curve.label === "Laplace (B)").x, [-1, 1]);
 });
 
 test("comparison delta color direction maps larger to green and smaller to red", () => {
@@ -562,4 +576,10 @@ test("spectrogram comparison shares one colour scale and acf comparison flags la
   assert.match(result.summary, /largest gap -0\.220 at lag 1/);
   assert.equal(acfComparison({plots: []}, acf([0.1], 100)), null);
   plotBounds(result.plot);
+});
+
+test("tone wander without a tone reads no tone instead of a dash", () => {
+  assert.equal(formatMetric({key: "tone_wander_hz", value: null, unit: "Hz"}), "no tone");
+  assert.equal(formatMetric({key: "tone_wander_hz", value: 1.5, unit: "Hz"}), "1.500");
+  assert.equal(formatMetric({key: "peak_hz", value: null, unit: "Hz"}), "--");
 });

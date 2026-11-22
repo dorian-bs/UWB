@@ -41,6 +41,8 @@ bool qorvo_settings_save(const qorvo_radio_state_t *state)
     return true;
 }
 void qorvo_control_pause(void) { pauses++; }
+static int role_calls;
+void qorvo_control_set_role(bool responder) { (void)responder; role_calls++; }
 bool qorvo_control_apply(const qorvo_radio_state_t *state) { (void)state; return true; }
 bool qorvo_control_resume(void) { return true; }
 void qorvo_diag_set(uint32_t flags, bool emit) { (void)flags; (void)emit; }

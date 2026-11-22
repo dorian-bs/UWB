@@ -122,6 +122,8 @@ input[type="checkbox"]:checked { background: var(--cb, var(--blue)); border-colo
 input[type="checkbox"]:checked::before { transform: rotate(-45deg) scale(1); }
 input[type="checkbox"]:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 .plot-view-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 8px 0 0; }
+.spectrogram-row { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+#spectrogram-chart { cursor: crosshair; }
 .axis-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; margin: 10px 0 8px; }
 .axis-grid fieldset { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .axis-grid .check { grid-column: 1 / -1; }
@@ -356,3 +358,16 @@ form button:hover { background: #0a9a70; }
 .analysis-panel progress::-webkit-progress-value { background: linear-gradient(90deg, #4fb3d1, #8e7cf0); }
 .analysis-panel progress::-moz-progress-bar { background: linear-gradient(90deg, #4fb3d1, #8e7cf0); }
 }
+
+/* ---------- Polish ---------- */
+.plot-controls { padding: 10px 12px; }
+.plot-controls .plot-view-row { align-items: end; gap: 10px 12px; margin-top: 10px; }
+.plot-controls .plot-view-row .check { min-height: 32px; }
+.axis-settings > summary, details.subpanel > summary { list-style: none; display: flex; align-items: center; gap: 6px; padding: 2px 0; font-weight: 600; }
+.axis-settings > summary::-webkit-details-marker { display: none; }
+.axis-settings > summary::before { content: "▸"; font-size: 11px; color: var(--muted); transition: transform .15s; }
+.axis-settings[open] > summary::before { transform: rotate(90deg); }
+.axis-settings > summary:hover { color: var(--ink); }
+.plot-heading h2 { margin: 0; }
+.plot-block { margin-top: 14px; }
+#spectrogram-chart { margin-top: 0; }

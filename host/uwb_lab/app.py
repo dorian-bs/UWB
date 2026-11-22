@@ -47,7 +47,13 @@ class Runtime:
         self.state = LabState()
         self.recorder = SessionRecorder(data_dir if data_dir is not None else DATA_DIR)
         self.calibration = CalibrationCapture(self.recorder.root)
-        self.experiments = BatchRunner(self.recorder.root, self.recorder, health_snapshot=self.health)
+        self.experiments = BatchRunner(
+            self.recorder.root,
+            self.recorder,
+            health_snapshot=self.health,
+            direction=lambda: self.direction,
+            swap=self.swap_direction,
+        )
         self.analysis = AnalysisService(self.experiments)
         self.operation_lock = asyncio.Lock()
         self.experiment_task: asyncio.Task[None] | None = None
@@ -59,6 +65,8 @@ class Runtime:
         self.exchange_quality = ExchangeQuality()
         self.quality_config: tuple[Any, ...] | None = None
         self.radio: RadioControl | None = None
+        self.demo_direction = "forward"
+        self.last_direction: str | None = None
         if self.source == "dual-serial":
             tx_port = os.getenv("UWB_SERIAL_PORT", "")
             rx_port = os.getenv("UWB_RESPONDER_PORT", "")
@@ -100,10 +108,43 @@ class Runtime:
         async with self.operation_lock:
             yield
 
+    @property
+    def direction(self) -> str:
+        return self.radio.direction if self.radio else self.demo_direction
+
+    @property
+    def can_swap(self) -> bool:
+        return self.radio is not None or self.source == "demo"
+
+    def direction_of(self, sample: dict[str, Any]) -> str | None:
+        if self.radio is not None:
+            return self.radio.direction_for(sample["board"]) or self.radio.direction
+        if self.source == "demo":
+            return "reverse" if sample["board"] == 2 else "forward"
+        return None
+
+    async def swap_direction(self) -> str:
+        """Exchange the initiator and responder roles; without hardware this only flips the demo flag."""
+        if not self.can_swap:
+            raise ControlError("Direction swapping needs the dual-serial hardware source")
+        if self.radio is not None:
+            await self.radio.swap_roles()
+        else:
+            self.demo_direction = "reverse" if self.demo_direction == "forward" else "forward"
+        return self.direction
+
     async def ingest(self, line: str, received_at: float | None = None) -> None:
         sample = self.state.add_line(line)
         if sample is None:
             return
+        direction = self.direction_of(sample)
+        if direction is not None:
+            sample["direction"] = direction
+            if self.last_direction not in (None, direction):
+                # Each initiator numbers its own exchanges, so the rate windows restart on a swap.
+                self.sample_rate.times.clear()
+                self.exchange_quality.recent.clear()
+            self.last_direction = direction
         requested = self.track_radio_config(self.radio.status() if self.radio else {})
         if sample["valid"]:
             self.sample_rate.add(received_at)
@@ -194,6 +235,7 @@ class Runtime:
             "observed_hz": self.sample_rate.value(),
             **self.sample_quality(radio),
             "radio": radio,
+            "direction": self.direction,
             "experiment": self.experiments.status(),
             "calibration": self.calibration.status(),
         }
@@ -212,7 +254,10 @@ async def demo_source() -> AsyncIterator[str]:
         elapsed = time.monotonic() - started
         true_distance = 2.0 + 0.25 * math.sin(elapsed / 8)
         multipath = random.random() < 0.15
-        measured = true_distance + random.gauss(0, 0.025) + (abs(random.gauss(0, 0.12)) if multipath else 0.0)
+        reverse = runtime.demo_direction == "reverse"
+        # A small direction-dependent offset, like unequal antenna delays, for the demo comparison.
+        measured = true_distance + (0.03 if reverse else 0.0) + random.gauss(0, 0.025)
+        measured += abs(random.gauss(0, 0.12)) if multipath else 0.0
         count = 128
         rx_dbm = random.gauss(-80, 0.7)
         fp_dbm = rx_dbm - (random.uniform(7, 14) if multipath else random.uniform(1, 4))
@@ -220,8 +265,8 @@ async def demo_source() -> AsyncIterator[str]:
         message = {
             "type": "range",
             "v": 2,
-            "board": 1,
-            "peer": 2,
+            "board": 2 if reverse else 1,
+            "peer": 1 if reverse else 2,
             "seq": sequence,
             "time_ms": int(elapsed * 1000),
             "raw_m": measured,
@@ -457,6 +502,15 @@ async def analysis_javascript() -> FileResponse:
     )
 
 
+@app.get("/spectrogram.js")
+async def spectrogram_javascript() -> FileResponse:
+    return FileResponse(
+        PACKAGE_DIR / "static" / "spectrogram.js",
+        media_type="text/javascript",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/api/status")
 async def status() -> dict[str, Any]:
     return runtime.status()
@@ -479,6 +533,17 @@ async def set_radio(payload: RadioConfig) -> dict[str, Any]:
     except OSError as error:
         runtime.radio.last_error = f"Radio recording failed: {error}"
         raise HTTPException(status_code=500, detail=runtime.radio.last_error) from error
+
+
+@app.post("/api/direction/swap")
+async def swap_direction() -> dict[str, Any]:
+    async with runtime.controls():
+        try:
+            return {"direction": await runtime.swap_direction()}
+        except ControlError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except OSError as error:
+            raise HTTPException(status_code=500, detail=str(error)) from error
 
 
 @app.post("/api/prior")
@@ -567,6 +632,10 @@ async def start_experiment(payload: BatchInput) -> dict[str, Any]:
             runtime.experiment_task.cancel()
             with suppress(asyncio.CancelledError):
                 await runtime.experiment_task
+        if (payload.bidirectional or payload.alternate_runs) and not runtime.can_swap:
+            raise HTTPException(
+                status_code=409, detail="Direction swapping needs the dual-serial hardware source"
+            )
         try:
             result = runtime.experiments.start(
                 payload,

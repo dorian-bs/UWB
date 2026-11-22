@@ -60,7 +60,7 @@ source fingerprint, outcomes, prior references, seed and library versions.
 | Summary | Count, signed bias, sample standard deviation (`ddof=1`), RMSE and linear-interpolated P95 absolute error |
 | Distribution fit | Density-normalized histogram with one maximum-likelihood fit chosen by the user: Gaussian, GMM, shifted log-normal, Student-t, Laplace or skew-normal; mean log likelihood, AIC, BIC and KS distance, plus a comparison of all models. Degenerate constant data is flagged |
 | GMM (fit option) | 1-6 components, fixed seed, five initializations, maximum 500 iterations, covariance regularization `1e-10 m²`; convergence, weights/means/spreads |
-| Spectrum | Pooled PSD density (m²/Hz) with 95% band, per-run lines and noise floor; spectrogram over the recorded time; autocorrelation (lags 1-20, ±1.96/√N). Uses every recorded run of the batch regardless of scope |
+| Spectrum | Pooled PSD density (m²/Hz) with 95% band, one thin line per run (up to 60 runs) and noise floor; spectrogram over the recorded time; autocorrelation (lags 1-20, ±1.96/√N). Uses every recorded run of the batch regardless of scope |
 
 Spectrum comparison (browser-side, from the two batches' pooled PSD results): both
 spectra are interpolated onto the coarser frequency grid over their overlapping range and
@@ -74,7 +74,7 @@ batch's white-noise limit. A batch with too few samples for a spectrum produces 
 
 Spectrum metrics: dominant tone (Hz), its excess over the median floor (dB),
 power share within ±2 bins, share of windows with a >12 dB narrowband peak,
-tone wander (std of the per-window peak frequency among tonal windows, ≥3),
+tone wander (std of the per-window peak frequency among tonal windows; shown as "no tone" with fewer than 3 such windows, e.g. for white noise),
 spectral flatness and lag-1/2 autocorrelation. Per-run dominant tones and a
 lag 1-5 whiteness check are tabulated.
 

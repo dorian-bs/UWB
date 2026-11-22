@@ -866,6 +866,13 @@ void qorvo_control_pause(void)
     qorvo_reset_exchange_timestamps();
 }
 
+void qorvo_control_set_role(bool responder)
+{
+    g_link.role = responder ? QORVO_ROLE_RX : QORVO_ROLE_TX;
+    g_link.peer_board_id = 0U;
+    g_link.current_exchange_counter = 0U;
+}
+
 bool qorvo_control_apply(const qorvo_radio_state_t *requested)
 {
     bool ok = qorvo_radio_apply(requested);

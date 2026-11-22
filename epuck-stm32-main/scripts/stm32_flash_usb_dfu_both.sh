@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Flash TxDebug and RxDebug to two STM32 boards in USB DFU mode at the same time.
-# DFU cannot tell the boards apart by role, so the first device (sorted by USB path) gets TX
-# and the second gets RX. Set SWAP=1 to reverse that.
+# Flash both STM32 boards (board 1 = TxDebug, board 2 = RxDebug) in USB DFU mode at the same time.
+# Roles are swappable at runtime, so which physical board gets which image does not matter:
+# the first device (sorted by USB path) gets board 1 and the second board 2. SWAP=1 reverses that.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -36,12 +36,12 @@ if [[ "${SWAP:-0}" == "1" ]]; then
   rx_path="${paths[0]}"
 fi
 
-echo "TxDebug -> USB path ${tx_path}"
-echo "RxDebug -> USB path ${rx_path}"
+echo "Board 1 (TxDebug) -> USB path ${tx_path}"
+echo "Board 2 (RxDebug) -> USB path ${rx_path}"
 
-DFU_PATH="${tx_path}" bash "${ROOT_DIR}/scripts/stm32_flash_usb_dfu.sh" TxDebug > >(sed 's/^/[TX] /') 2>&1 &
+DFU_PATH="${tx_path}" bash "${ROOT_DIR}/scripts/stm32_flash_usb_dfu.sh" TxDebug > >(sed 's/^/[board1] /') 2>&1 &
 tx_pid=$!
-DFU_PATH="${rx_path}" bash "${ROOT_DIR}/scripts/stm32_flash_usb_dfu.sh" RxDebug > >(sed 's/^/[RX] /') 2>&1 &
+DFU_PATH="${rx_path}" bash "${ROOT_DIR}/scripts/stm32_flash_usb_dfu.sh" RxDebug > >(sed 's/^/[board2] /') 2>&1 &
 rx_pid=$!
 
 status=0

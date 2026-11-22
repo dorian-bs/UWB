@@ -54,6 +54,8 @@ class BoardSimulator:
             self.snapshot["running"] = False
         elif action == "RESUME":
             self.snapshot["running"] = True
+        elif action == "ROLE":
+            self.snapshot["role"] = args[0].lower()
         elif action == "SET":
             keys = ("revision", "period_ms", "channel", "preamble", "data_rate", "tx_power")
             keys += ("tx_ant_dly", "rx_ant_dly", "jitter_ms")[: len(args) - len(keys)]
@@ -787,6 +789,11 @@ def test_ingest_adds_rate_and_requested_rate_to_streamed_samples():
     from uwb_lab.app import Runtime
 
     class FakeRadio:
+        direction = "forward"
+
+        def direction_for(self, board):
+            return None
+
         def status(self):
             return {
                 "boards": {
@@ -817,3 +824,32 @@ def test_ingest_adds_rate_and_requested_rate_to_streamed_samples():
         assert last["rate_hz"] == pytest.approx(5)
 
     asyncio.run(scenario())
+
+
+def test_swap_roles_exchanges_initiator_and_tags_direction():
+    control, tx, rx = pair()
+    asyncio.run(control.refresh())
+    assert control.direction == "forward"
+    assert control.direction_for(1) == "forward" and control.direction_for(2) == "reverse"
+
+    asyncio.run(control.swap_roles())
+    assert control.direction == "reverse"
+    assert control.boards["tx"] is rx and control.boards["rx"] is tx
+    assert ("ROLE", ("TX",)) in rx.commands and ("ROLE", ("RX",)) in tx.commands
+    assert control.status()["direction"] == "reverse"
+    # The responder listens before the new initiator polls.
+    assert tx.snapshot["running"] and rx.snapshot["running"]
+    assert control.direction_for(1) == "forward"  # board ids keep their meaning across swaps
+
+    asyncio.run(control.swap_roles())
+    assert control.direction == "forward"
+
+
+def test_swap_roles_failure_restores_roles_and_pauses():
+    radio = radio_module()
+    control, tx, rx = pair(fail="ROLE")
+    asyncio.run(control.refresh())
+    with pytest.raises(radio.ControlError):
+        asyncio.run(control.swap_roles())
+    assert control.direction == "forward"
+    assert not tx.snapshot["running"] and not rx.snapshot["running"]

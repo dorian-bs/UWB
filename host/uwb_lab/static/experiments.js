@@ -15,6 +15,9 @@ function experimentPayload(fields) {
     interval_s: numeric("interval_s", false, 0),
     start_delay_s: numeric("start_delay_s", false, 0),
     manual_start: fields.manual_start === true || fields.manual_start === "on",
+    bidirectional: fields.bidirectional === true || fields.bidirectional === "on",
+    swap_every_s: fields.swap_every_s === undefined ? 30 : numeric("swap_every_s", false, 5),
+    alternate_runs: fields.alternate_runs === true || fields.alternate_runs === "on",
   };
 }
 

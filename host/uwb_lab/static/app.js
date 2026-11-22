@@ -318,6 +318,7 @@ function startDashboard() {
   let streamOpen = false;
   let radioInitialized = false;
   let radioSubmitting = false;
+  let directionSwapping = false;
   let calibrationDtuPerCm = 0;
   let calibrationStickyNote = "";
   let latestStatus = null;
@@ -552,6 +553,68 @@ function startDashboard() {
     }
   }
 
+  let spectrogramSettings = validateSpectrogramSettings(SPECTROGRAM_DEFAULTS);
+  let spectrogramDrawnAt = 0;
+  let spectrogramHover = null;
+  try {
+    const stored = localStorage.getItem(SPECTROGRAM_STORAGE_KEY);
+    if (stored !== null) spectrogramSettings = validateSpectrogramSettings(JSON.parse(stored));
+  } catch (error) {
+    showError("display-warning", `Spectrogram settings could not be loaded: ${error.message}. Using defaults.`);
+  }
+  byId("spectrogram-signal").innerHTML = SPECTROGRAM_SIGNALS.map(([key, label]) => `<option value="${key}">${label}</option>`).join("");
+  byId("spectrogram-scale").innerHTML = SPECTROGRAM_SCALES.map(([key, label]) => `<option value="${key}">${label}</option>`).join("");
+  function syncSpectrogramControls() {
+    const settings = spectrogramSettings;
+    byId("show-spectrogram").checked = settings.enabled;
+    byId("spectrogram-signal").value = settings.signal;
+    byId("spectrogram-scale").value = settings.scale;
+    for (const [id, key] of [["segment", "segment"], ["hop", "hop"], ["history", "history"], ["maxhz", "maxHz"],
+      ["height", "height"], ["min", "min"], ["max", "max"]]) byId(`spectrogram-${id}`).value = settings[key];
+    byId("spectrogram-auto").checked = settings.auto;
+    byId("spectrogram-peak").checked = settings.peak;
+    byId("spectrogram-min").disabled = byId("spectrogram-max").disabled = settings.auto;
+  }
+  function updateSpectrogramSettings() {
+    const number = (id) => byId(`spectrogram-${id}`).value === "" ? NaN : Number(byId(`spectrogram-${id}`).value);
+    const candidate = {
+      enabled: byId("show-spectrogram").checked, signal: byId("spectrogram-signal").value,
+      scale: byId("spectrogram-scale").value, segment: number("segment"), hop: number("hop"),
+      history: number("history"), maxHz: number("maxhz"), height: number("height"),
+      auto: byId("spectrogram-auto").checked, min: number("min"), max: number("max"),
+      peak: byId("spectrogram-peak").checked,
+    };
+    byId("spectrogram-min").disabled = byId("spectrogram-max").disabled = candidate.auto;
+    try {
+      spectrogramSettings = validateSpectrogramSettings(candidate);
+      showError("spectrogram-error", "");
+      try { localStorage.setItem(SPECTROGRAM_STORAGE_KEY, JSON.stringify(spectrogramSettings)); } catch {}
+      drawSpectrogramPanel(true);
+    } catch (error) { showError("spectrogram-error", error.message); }
+  }
+  // The spectra cost a few milliseconds each; redraw at most four times a second unless a setting changed.
+  function drawSpectrogramPanel(force = false) {
+    const settings = spectrogramSettings;
+    byId("spectrogram-block").hidden = !settings.enabled;
+    if (!settings.enabled) return;
+    const now = performance.now();
+    if (!force && now - spectrogramDrawnAt < 250) return;
+    spectrogramDrawnAt = now;
+    const canvas = byId("spectrogram-chart");
+    canvas.style.setProperty("--plot-height", `${settings.height}px`);
+    const result = drawSpectrogram(canvas, view.visible(settings.history), settings, chartTheme(), spectrogramHover);
+    byId("spectrogram-summary").textContent = result ? formatSpectrogramSummary(result.model, result.image) : "";
+  }
+  {
+    const canvas = byId("spectrogram-chart");
+    canvas.addEventListener("mousemove", (event) => {
+      const rect = canvas.getBoundingClientRect();
+      spectrogramHover = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+      drawSpectrogramPanel(true);
+    });
+    canvas.addEventListener("mouseleave", () => { spectrogramHover = null; drawSpectrogramPanel(true); });
+  }
+
   function drawAll() {
     byId("distance-chart").style.setProperty("--plot-height", `${preferences.height}px`);
     byId("residual-chart").style.setProperty("--plot-height", `${preferences.secondPlot.height}px`);
@@ -565,6 +628,7 @@ function startDashboard() {
     ]) byId(id).textContent = format(last[key], key === "residual_m" || key === "rolling_bias_m");
     drawChart(byId("distance-chart"), samples, preferences);
     if (preferences.secondary) drawChart(byId("residual-chart"), view.visible(preferences.secondPlot.count), preferences.secondPlot);
+    drawSpectrogramPanel();
     byId("view-state").textContent = view.paused() ? "Paused view - acquisition continues" : "Live view";
     byId("view-state").classList.toggle("paused", view.paused());
     byId("pause-view").textContent = view.paused() ? "Resume view" : "Pause view";
@@ -667,7 +731,7 @@ function startDashboard() {
   }
   function loadRadioFields(state) {
     const form = byId("radio-form");
-    form.elements.namedItem("sampling_hz").value = (1000 / state.period_ms).toFixed(3);
+    form.elements.namedItem("sampling_hz").value = (1000 / state.period_ms).toFixed(2);
     for (const key of ["channel", "preamble", "data_rate"]) form.elements.namedItem(key).value = state[key];
     // Boards without jitter support report nothing; keep the box off and leave the last value for editing.
     form.elements.namedItem("jitter_enabled").checked = state.jitter_ms > 0;
@@ -685,13 +749,19 @@ function startDashboard() {
     byId("radio-fields").disabled = !available || radioSubmitting || status.experiment?.active || status.calibration?.active;
     byId("radio-refresh").disabled = !available || radioSubmitting || status.experiment?.active || status.calibration?.active;
     byId("observed-rate").textContent = `${formatAnalysisValue(status.observed_hz, "Hz")} samples/s` +
-      (Number.isFinite(status.requested_hz) ? ` of ${formatAnalysisValue(status.requested_hz, "Hz")} requested` : "") +
+      (Number.isFinite(status.requested_hz) ? ` of ${status.requested_hz.toFixed(1)} requested` : "") +
       (Number.isFinite(status.exchange_success_pct) ? `; ${status.exchange_success_pct.toFixed(0)}% of exchange attempts succeed` : "");
     const observed = status.observed_hz;
     byId("yield-value").textContent = Number.isFinite(observed) && Number.isFinite(status.requested_hz)
-      ? observed.toFixed(observed < 10 ? 2 : 1) : "--";
+      ? observed.toFixed(1) : "--";
     byId("yield-unit").textContent = Number.isFinite(status.requested_hz)
-      ? `/ ${formatAnalysisValue(status.requested_hz, "Hz")} Hz` : "Hz";
+      ? `/ ${status.requested_hz.toFixed(1)} Hz` : "Hz";
+    const canSwap = (radio?.supported || status.source === "demo") && !radio?.busy && !directionSwapping &&
+      !status.experiment?.active && !status.calibration?.active && status.connected;
+    byId("direction-swap").disabled = !canSwap;
+    byId("direction-state").textContent = status.direction
+      ? `Direction: ${status.direction === "forward" ? "forward (initial TX board initiates)" : "reverse (initial RX board initiates)"}`
+      : "Direction: --";
     if (!radio?.supported) {
       byId("radio-state").textContent = "Requires dual-serial mode and updated firmware on both USB-connected boards. Demo, replay and single-board sources are read-only.";
       return;
@@ -751,6 +821,8 @@ function startDashboard() {
   for (const prefix of ["", "second-"]) {
     byId(`${prefix}plot-controls`).addEventListener("change", () => updatePlotPreferences(prefix));
   }
+  byId("show-spectrogram").addEventListener("change", updateSpectrogramSettings);
+  byId("spectrogram-block").addEventListener("change", updateSpectrogramSettings);
   byId("pause-view").addEventListener("click", () => {
     if (view.paused()) view.resume(); else view.pause();
     drawAll();
@@ -758,7 +830,11 @@ function startDashboard() {
   byId("reset-display").addEventListener("click", () => {
     preferences = validatePreferences(DEFAULTS);
     showError("plot-error", ""); showError("second-plot-error", "");
-    showError("settings-error", ""); syncControls(); savePreferences(); drawAll();
+    showError("settings-error", ""); syncControls(); savePreferences();
+    spectrogramSettings = validateSpectrogramSettings(SPECTROGRAM_DEFAULTS);
+    showError("spectrogram-error", ""); syncSpectrogramControls();
+    try { localStorage.setItem(SPECTROGRAM_STORAGE_KEY, JSON.stringify(spectrogramSettings)); } catch {}
+    drawAll();
   });
   byId("toggle-controls").addEventListener("click", () => {
     preferences.controls = !preferences.controls; syncControls(); savePreferences(); drawAll();
@@ -867,6 +943,22 @@ function startDashboard() {
       updateRadioStatus(status);
     } catch (error) { showError("radio-error", error.message); }
   });
+  byId("direction-swap").addEventListener("click", async () => {
+    showError("radio-error", "");
+    directionSwapping = true;
+    byId("direction-swap").disabled = true;
+    byId("radio-result").textContent = "Swapping TX and RX roles...";
+    try {
+      await request("/api/direction/swap", { method: "POST" });
+      byId("radio-result").textContent = "Roles swapped.";
+    } catch (error) {
+      byId("radio-result").textContent = "Swap not confirmed; inspect board states below.";
+      showError("radio-error", error.message);
+    } finally {
+      directionSwapping = false;
+      await refreshStatus();
+    }
+  });
   byId("radio-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     showError("radio-error", "");
@@ -901,7 +993,7 @@ function startDashboard() {
     drawAll();
     window.dispatchEvent(new Event("resize"));
   });
-  syncControls(); drawAll(); renderCalibration(); connect(); refreshStatus();
+  syncControls(); syncSpectrogramControls(); drawAll(); renderCalibration(); connect(); refreshStatus();
   setInterval(refreshStatus, 1000);
 }
 

@@ -385,6 +385,7 @@ test("dashboard wires hardware capture, server preview, apply and reset without 
     startExperimentPanel: () => ({update() {}}), startAnalysisPanel: () => ({update() {}}),
     formatAnalysisValue: require("../uwb_lab/static/analysis.js").formatAnalysisValue,
     chartTheme: () => ({text: "", grid: "", zero: "", series: {}}),
+    ...require("../uwb_lab/static/spectrogram.js"), drawSpectrogram: () => null, performance: {now: () => 0},
     fetch: async (path, options) => {
       if (options.method === "POST") posts.push([path, JSON.parse(options.body || "{}")]);
       if (path === "/api/calibration/start") status.calibration = {
@@ -442,4 +443,46 @@ test("dashboard wires hardware capture, server preview, apply and reset without 
   assert.equal(byId("calibration-captured").textContent, "0");
   assert.equal(byId("calibration-apply").disabled, true);
   assert.ok(posts.every(([path]) => path.startsWith("/api/calibration/")));
+});
+
+const spectrogramContext = { module: { exports: {} } };
+vm.createContext(spectrogramContext);
+vm.runInContext(fs.readFileSync(`${__dirname}/../uwb_lab/static/spectrogram.js`, "utf8"), spectrogramContext);
+const spectrogram = spectrogramContext.module.exports;
+
+function toneSamples(count, { hz = 2, rate = 20, drop = () => false } = {}) {
+  const samples = [];
+  for (let index = 0; index < count; index++) {
+    if (drop(index)) continue;
+    samples.push({ seq: index, time_ms: Math.round(index * 1000 / rate), residual_m: 0.01 * Math.sin(2 * Math.PI * hz * index / rate) });
+  }
+  return samples;
+}
+
+test("spectrogram finds a steady tone, also with lost exchanges", () => {
+  const settings = spectrogram.validateSpectrogramSettings({ segment: 64, hop: 8, history: 600 });
+  for (const drop of [() => false, (index) => index % 9 === 4]) {
+    const model = spectrogram.computeSpectrogram(toneSamples(400, { drop }), settings);
+    const image = spectrogram.spectrogramImage(model, settings);
+    assert.ok(Math.abs(model.fs - 20) < 0.5);
+    assert.ok(model.columns.length > 20);
+    const peaks = image.peaks.filter(Boolean);
+    assert.ok(peaks.length > model.columns.length * 0.9);
+    assert.ok(peaks.every((peak) => Math.abs(peak.frequency - 2) < 0.5), JSON.stringify(peaks.slice(0, 3)));
+  }
+});
+
+test("spectrogram waits for a full window and ignores samples before a device restart", () => {
+  const settings = spectrogram.validateSpectrogramSettings({ segment: 32, hop: 4, history: 200 });
+  assert.equal(spectrogram.computeSpectrogram(toneSamples(31), settings), null);
+  const restarted = [...toneSamples(100), ...toneSamples(40).map((sample) => ({ ...sample, time_ms: sample.time_ms + 10 }))];
+  const model = spectrogram.computeSpectrogram(restarted, settings);
+  assert.ok(model.times[0] > -2 && model.times[0] <= 0);
+});
+
+test("spectrogram settings reject impossible windows", () => {
+  assert.equal(spectrogram.validateSpectrogramSettings({}).signal, "residual_m");
+  for (const changes of [{ segment: 8 }, { hop: 100, segment: 64 }, { history: 100, segment: 64 }, { min: 5, max: 5 }, { signal: "x" }, { maxHz: -1 }]) {
+    assert.throws(() => spectrogram.validateSpectrogramSettings(changes), /Spectrogram/);
+  }
 });

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import time
 
 import pytest
@@ -8,7 +9,7 @@ import pytest
 
 @pytest.mark.parametrize(
     "path",
-    ["/", "/app.css", "/app.js", "/experiments.js", "/analysis.js"],
+    ["/", "/app.css", "/app.js", "/experiments.js", "/analysis.js", "/spectrogram.js"],
 )
 def test_dashboard_assets_are_not_cached_across_host_updates(client, path):
     response = client.get(path)
@@ -122,5 +123,34 @@ def test_shutdown_storage_error_still_cleans_runtime(tmp_path, monkeypatch):
         assert runtime.task.done()
         assert runtime.analysis.closing
         assert runtime.experiments.status()["outcome"] == "failed"
+
+    asyncio.run(scenario())
+
+
+def test_demo_direction_swap_tags_samples():
+    import asyncio
+
+    from uwb_lab.app import Runtime
+
+    async def scenario():
+        runtime = Runtime()
+        runtime.source = "demo"
+        line = {
+            "type": "range",
+            "v": 1,
+            "board": 1,
+            "peer": 2,
+            "seq": 1,
+            "time_ms": 1,
+            "raw_m": 2,
+            "corrected_m": 2,
+            "valid": True,
+        }
+        await runtime.ingest(json.dumps(line))
+        assert runtime.state.samples[-1]["direction"] == "forward"
+        assert await runtime.swap_direction() == "reverse"
+        await runtime.ingest(json.dumps(line | {"board": 2, "peer": 1, "seq": 2}))
+        assert runtime.state.samples[-1]["direction"] == "reverse"
+        assert runtime.state.sequence_gaps == 0
 
     asyncio.run(scenario())

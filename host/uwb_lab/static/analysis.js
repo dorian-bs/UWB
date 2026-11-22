@@ -64,7 +64,7 @@ function analysisCardSummary(method, metrics) {
     peak_excess_db: "Strongest line against the median noise floor; white noise stays below about 4 dB",
     tonal_share_pct: "Share of all noise power within two bins of the strongest line",
     narrowband_pct: "Share of windows holding a line 12 dB above their own median; white noise gives about 0%",
-    tone_wander_hz: "Standard deviation of the strongest line's frequency across windows that hold a tone",
+    tone_wander_hz: "Standard deviation of the strongest line's frequency across windows that hold a tone; needs at least 3 such windows, otherwise it reads \"no tone\" (typical of white noise)",
     flatness: "Geometric over arithmetic mean of the spectrum: 1 is perfectly white, near 0 is dominated by lines",
     acf_lag1: "Correlation between neighbouring samples; white noise stays within about +-2/sqrt(n)",
     acf_lag2: "Correlation two samples apart; a tone near a quarter of the sample rate makes this strongly negative",
@@ -135,6 +135,12 @@ function comparisonLegendLabels(_series) {
   return [];
 }
 
+// Tone wander is undefined without at least three windows holding a tone; say so instead of showing a bare dash.
+function formatMetric(metric, signed = false) {
+  if (metric?.key === "tone_wander_hz" && metric.value == null) return "no tone";
+  return formatAnalysisValue(metric?.value ?? null, metric?.unit || "", signed);
+}
+
 function comparisonMetricRows(primaryMetrics, secondaryMetrics) {
   const index = (metrics) => new Map(metrics.map((metric) => [metric.key, metric]));
   const left = index(primaryMetrics), right = index(secondaryMetrics);
@@ -147,8 +153,8 @@ function comparisonMetricRows(primaryMetrics, secondaryMetrics) {
       ? second.value - first.value : null;
     return [
       label,
-      formatAnalysisValue(first?.value ?? null, unit),
-      formatAnalysisValue(second?.value ?? null, unit),
+      formatMetric(first),
+      formatMetric(second),
       formatAnalysisValue(delta, unit, true),
     ];
   });
@@ -199,15 +205,24 @@ function shiftSeriesX(series, delta) {
   return {...series, x: series.x.map((value) => value + delta)};
 }
 
-function overlaySeries(left, right, leftLabel, rightLabel, includeFits = false) {
+function histogramMean(bars) {
+  const total = bars.y.reduce((sum, value) => sum + value, 0);
+  return total > 0 ? bars.x.reduce((sum, value, index) => sum + value * bars.y[index], 0) / total : 0;
+}
+
+// With `centered`, each batch is shifted so its histogram mean sits at 0, which removes the bias from the comparison.
+function overlaySeries(left, right, leftLabel, rightLabel, includeFits = false, centered = false) {
   const leftPalette = ["#176b87", "#087f5b", "#966000", "#7851a9"];
   const rightPalette = ["#b63036", "#6d3ca4", "#b35c10", "#536878"];
   const leftBars = left.find((curve) => curve.label === "Empirical density");
   const rightBars = right.find((curve) => curve.label === "Empirical density");
   if (!leftBars || !rightBars) return [];
-  const [alignedLeftBars, alignedRightBars] = alignHistogramSeries(leftBars, rightBars);
-  const leftDelta = alignedLeftBars.x[0] - leftBars.x[0];
-  const rightDelta = alignedRightBars.x[0] - rightBars.x[0];
+  const leftDelta = centered ? -histogramMean(leftBars) : 0;
+  const rightDelta = centered ? -histogramMean(rightBars) : 0;
+  const [alignedLeftBars, alignedRightBars] = centered
+    ? [shiftSeriesX(leftBars, leftDelta), shiftSeriesX(rightBars, rightDelta)]
+    : alignHistogramSeries(leftBars, rightBars);
+  const rightShift = alignedRightBars.x[0] - rightBars.x[0];
   const withStyle = (series, palette, suffix) => [series]
     .map((curve, index) => ({
     ...curve,
@@ -232,7 +247,7 @@ function overlaySeries(left, right, leftLabel, rightLabel, includeFits = false) 
   return [
     ...combined,
     ...fitted(left, leftPalette, leftLabel, leftDelta),
-    ...fitted(right, rightPalette, rightLabel, rightDelta),
+    ...fitted(right, rightPalette, rightLabel, rightShift),
   ];
 }
 
@@ -712,6 +727,7 @@ function startAnalysisPanel({request, showError}) {
   let cards = new Map();
   const compareOpen = new Map();
   const plotOpen = new Map();
+  let compareCenterDistributions = false;
   const node = (tag, text, className) => {
     const element = document.createElement(tag);
     if (text != null) element.textContent = text;
@@ -839,7 +855,12 @@ function startAnalysisPanel({request, showError}) {
       const header = node("header", null, "analysis-card-header");
       const title = node("div", null, "analysis-card-title");
       title.append(node("h3", "Residual distribution overlap"));
-      header.append(title); card.append(header);
+      const centerLabel = node("label", null, "check");
+      const centerBox = node("input");
+      centerBox.type = "checkbox";
+      centerBox.checked = compareCenterDistributions;
+      centerLabel.append(centerBox, "Align centers (remove bias)");
+      header.append(title, centerLabel); card.append(header);
       const fitLeft = analysisCardSummary("distribution", distLeft.metrics).metrics;
       const fitRight = analysisCardSummary("distribution", distRight.metrics).metrics;
       const fitTiles = node("dl", null, "analysis-metrics");
@@ -855,13 +876,20 @@ function startAnalysisPanel({request, showError}) {
       });
       if (fitTiles.children.length) card.append(fitTiles);
       const canvas = node("canvas");
+      const buildSeries = () => overlaySeries(
+        distLeft.plots[0].series, distRight.plots[0].series, primaryLabel, secondaryLabel,
+        preferences.compare_show_fits, compareCenterDistributions
+      );
       const plot = {
         x_label: distLeft.plots[0].x_label,
         y_label: distLeft.plots[0].y_label,
-        series: overlaySeries(
-          distLeft.plots[0].series, distRight.plots[0].series, primaryLabel, secondaryLabel, preferences.compare_show_fits
-        ),
+        series: buildSeries(),
       };
+      centerBox.addEventListener("change", () => {
+        compareCenterDistributions = centerBox.checked;
+        plot.series = buildSeries();
+        drawAnalysisChart(canvas, plot);
+      });
       canvas.setAttribute("aria-label", `Distribution overlap: ${plot.x_label}; ${plot.y_label}`);
       card.append(canvas);
       const labels = comparisonLegendLabels(plot.series);
@@ -911,7 +939,7 @@ function startAnalysisPanel({request, showError}) {
       if (note) card.append(node("p", note, "plot-note"));
       const addFold = (title, content, canvases) => {
         const key = `compare:${title}`, fold = node("details", null, "analysis-method-details analysis-plot");
-        fold.open = plotOpen.has(key) ? plotOpen.get(key) : false;
+        fold.open = plotOpen.has(key) ? plotOpen.get(key) : true;
         fold.addEventListener("toggle", () => {
           plotOpen.set(key, fold.open);
           if (fold.open) canvases.forEach(({canvas, plot}) => drawAnalysisChart(canvas, plot));
@@ -1037,8 +1065,8 @@ function startAnalysisPanel({request, showError}) {
         const cell = node("div", null, `metric-tile${primary ? " metric-tile--primary" : ""}`);
         cell.dataset.key = metric.key;
         const value = node("dd", null, "metric-value");
-        value.append(node("strong", formatAnalysisValue(metric.value, metric.unit, primary)));
-        if (metric.unit) value.append(node("span", metric.unit, "metric-unit"));
+        value.append(node("strong", formatMetric(metric, primary)));
+        if (metric.unit && metric.value != null) value.append(node("span", metric.unit, "metric-unit"));
         const label = node("dt", metric.label);
         label.title = metric.title;
         cell.append(label, value);
@@ -1065,7 +1093,7 @@ function startAnalysisPanel({request, showError}) {
         if (item.method === "psd" && plot.title) {
           // Each spectrum chart sits in its own roll-down; hidden canvases have no size, so redraw on open.
           const key = plot.title, fold = node("details", null, "analysis-method-details analysis-plot");
-          fold.open = plotOpen.has(key) ? plotOpen.get(key) : key === "Power spectral density";
+          fold.open = plotOpen.has(key) ? plotOpen.get(key) : true;
           fold.addEventListener("toggle", () => {
             plotOpen.set(key, fold.open);
             if (fold.open) drawAnalysisChart(canvas, plot);
@@ -1300,6 +1328,6 @@ function startAnalysisPanel({request, showError}) {
 
 if (typeof module !== "undefined") module.exports = {
   validateAnalysisPreferences, resultMatches, chartBounds, formatAnalysisValue, analysisCardSummary,
-  plotBounds, logTicks, niceTicks, heatColor, drawAnalysisChart, analysisSourceSummary, analysisLegendLabels, comparisonMetricRows, comparisonMetricTiles,
+  formatMetric, plotBounds, logTicks, niceTicks, heatColor, drawAnalysisChart, analysisSourceSummary, analysisLegendLabels, comparisonMetricRows, comparisonMetricTiles,
   overlaySeries, spectrumComparison, spectrogramComparison, acfComparison, colorWithAlpha, comparisonDeltaClass, comparisonLegendLabels,
 };

@@ -82,14 +82,19 @@ make esp-config
 make esp-flash
 ```
 
-After building the STM32 images, connect **only the board being flashed**:
+After building the STM32 images, put both boards in USB DFU mode (hold BOOT, tap RESET, release BOOT)
+and flash them in one command:
 
-| Board | ST-Link | USB DFU bootloader |
-| --- | --- | --- |
-| Initiator (TX) | `make stm-tx-flash` | `make stm-tx-dfu-flash` |
-| Responder (RX) | `make stm-rx-flash` | `make stm-rx-dfu-flash` |
+```bash
+make stm-flash
+```
 
-Only the initiator publishes range measurements. Firmware builds and flashing
+TX/RX is only the boot role: the dashboard swap button (or the batch direction toggles) exchanges
+roles at runtime, so both boards must run this firmware and it does not matter which physical board
+gets which image. For a single board or ST-Link, run `epuck-stm32-main/scripts/stm32_flash.sh
+TxDebug|RxDebug` directly.
+
+Only the current initiator publishes range measurements. Firmware builds and flashing
 are separate from `make verify` and require the appropriate tools/boards.
 
 ### Connect the dashboard

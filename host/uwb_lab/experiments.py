@@ -7,7 +7,7 @@ import math
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .analysis import Moments
 from .core import Prior, SessionRecorder, utc_now, write_json_atomic
+from .radio import ControlError
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,16 @@ class BatchInput(BaseModel):
     interval_s: float = Field(default=10, ge=0)
     start_delay_s: float = Field(default=0, ge=0)
     manual_start: bool = False
+    # Swap initiator and responder every swap_every_s inside each run, so every run holds both directions.
+    bidirectional: bool = False
+    swap_every_s: float = Field(default=30, ge=5)
+    # Run the 2nd, 4th, ... run in the opposite direction to the 1st.
+    alternate_runs: bool = False
+
+
+MIN_SEGMENT_S = 5.0  # no in-run swap when less than this remains
+OPPOSITE = {"forward": "reverse", "reverse": "forward"}
+FIELDS = ("raw_m", "corrected_m")
 
 
 def run_sample_yield(batch: dict[str, Any], run: dict[str, Any]) -> tuple[int, float] | None:
@@ -55,7 +66,13 @@ class BatchRunner:
         *,
         clock: Callable[[], float] = time.monotonic,
         health_snapshot: Callable[[], dict[str, int]] = dict,
+        direction: Callable[[], str] | None = None,
+        swap: Callable[[], Awaitable[str]] | None = None,
     ) -> None:
+        self.direction = direction
+        self.swap = swap
+        self.segment_started = 0.0
+        self.direction_moments: dict[str, dict[str, Moments]] = {}
         self.root = root / "experiments"
         self.recorder = recorder
         self.clock = clock
@@ -112,6 +129,7 @@ class BatchRunner:
             "prior": prior.to_dict(),
             "radio": radio_snapshot,
             "started_at": utc_now(),
+            "start_direction": self.direction() if self.direction else None,
             "outcome": "running",
             "error": None,
             "runs": [
@@ -145,6 +163,24 @@ class BatchRunner:
             self.deadline = self.phase_started + config["start_delay_s"]
             self._persist()
         else:
+            self._start_recording()
+
+    def _target_direction(self) -> str | None:
+        assert self.meta is not None
+        start = self.meta.get("start_direction")
+        if start is None or not self.meta["config"].get("alternate_runs"):
+            return None
+        return start if self.index % 2 == 0 else OPPOSITE[start]
+
+    def _start_recording(self) -> None:
+        """Open the run, first switching direction when this run must go the other way."""
+        target = self._target_direction()
+        if target is not None and self.direction is not None and self.direction() != target:
+            self.phase = "swap"
+            self.phase_started = self.clock()
+            self.deadline = float("inf")
+            self._persist()
+        else:
             self._open_run()
 
     def begin_waiting_run(self) -> dict[str, Any]:
@@ -157,7 +193,7 @@ class BatchRunner:
             self.deadline = self.phase_started + self.meta["config"]["start_delay_s"]
             self._persist()
         else:
-            self._open_run()
+            self._start_recording()
         return self.status()
 
     def _open_run(self) -> None:
@@ -166,15 +202,18 @@ class BatchRunner:
         path = self.recorder.start(run["run_id"], self.meta["source"], parent=self.directory / "runs")
         run.update(
             state="recording",
+            direction=self.direction() if self.direction else None,
+            swaps=0,
             session=str(path.relative_to(self.directory)),
             started_at=utc_now(),
             sample_count=0,
             excluded_count=0,
             health_start=self.health_snapshot(),
         )
-        self.moments = {field: Moments() for field in ("raw_m", "corrected_m")}
+        self.moments = {field: Moments() for field in FIELDS}
+        self.direction_moments = {}
         self.phase = "recording"
-        self.phase_started = self.clock()
+        self.phase_started = self.segment_started = self.clock()
         self.recorder.record_prior(self.prior)
         if self.meta["radio"] is not None:
             self.recorder.record_radio(
@@ -202,6 +241,7 @@ class BatchRunner:
             summaries={field: moments.summary() for field, moments in self.moments.items()},
             summary=self.moments["corrected_m"].summary(),
         )
+        self._direction_summaries(run)
         run["sample_yield_pct"] = sample_yield_pct(self.meta, [run])
         end = self.health_snapshot()
         run["health_delta"] = {
@@ -223,11 +263,11 @@ class BatchRunner:
         if self.pending_stop is not None:
             self.stop(*self.pending_stop)
             return
-        if self.phase == "waiting" or self.clock() < self.deadline:
+        if self.phase in ("waiting", "swap") or self.clock() < self.deadline:
             return
         assert self.meta is not None
         if self.phase == "delay":
-            self._open_run()
+            self._start_recording()
         elif self.phase == "recording":
             if not self.moments["corrected_m"].count:
                 self.stop("failed", "No valid measurements in the run")
@@ -279,7 +319,29 @@ class BatchRunner:
             run["excluded_count"] += 1
         run["summary"] = self.moments["corrected_m"].summary()
         run["summaries"] = {field: moments.summary() for field, moments in self.moments.items()}
+        direction = sample.get("direction")
+        if direction and sample["valid"] and isinstance(expected, (int, float)) and math.isfinite(expected):
+            moments = self.direction_moments.setdefault(direction, {field: Moments() for field in FIELDS})
+            for field, value in moments.items():
+                value.add(sample[field] - expected)
+            self._direction_summaries(run)
         return run["run_id"]
+
+    def _direction_summaries(self, run: dict[str, Any]) -> None:
+        """Residual statistics per direction, and the offset between them (zero when symmetric)."""
+        if not self.direction_moments:
+            return
+        summaries = {
+            direction: {field: moments.summary() for field, moments in fields.items()}
+            for direction, fields in self.direction_moments.items()
+        }
+        run["direction_summaries"] = summaries
+        forward, reverse = summaries.get("forward"), summaries.get("reverse")
+        if forward and reverse and forward["corrected_m"]["count"] and reverse["corrected_m"]["count"]:
+            run["direction_offset_m"] = forward["corrected_m"]["bias_m"] - reverse["corrected_m"]["bias_m"]
+            run["direction_mean_m"] = (
+                forward["corrected_m"]["bias_m"] + reverse["corrected_m"]["bias_m"]
+            ) / 2
 
     def stop(self, outcome: str, reason: str | None) -> None:
         if not self.active:
@@ -318,10 +380,43 @@ class BatchRunner:
             self.intervals = None
             self.pending_stop = None
 
+    async def _change_direction(self) -> None:
+        if self.swap is None or not self.active or self.meta is None:
+            return
+        config = self.meta["config"]
+        if self.phase == "swap":
+            starting = True
+        elif (
+            self.phase == "recording"
+            and config["bidirectional"]
+            and self.clock() - self.segment_started >= config["swap_every_s"]
+            and self.deadline - self.clock() >= MIN_SEGMENT_S
+        ):
+            starting = False
+        else:
+            return
+        run = self.meta["runs"][self.index]
+        phase = self.phase
+        try:
+            await self.swap()
+        except ControlError as error:
+            if self.active and self.phase == phase:
+                self.stop("failed", f"Direction swap failed: {error}")
+            return
+        if not self.active or self.phase != phase:
+            return
+        if starting:
+            self._open_run()
+        else:
+            run["swaps"] += 1
+            self.segment_started = self.clock()
+            self._persist()
+
     async def supervise(self) -> None:
         while self.active:
             try:
                 self.advance()
+                await self._change_direction()
             except OSError as error:
                 logger.exception("Experiment scheduling/storage failed")
                 try:

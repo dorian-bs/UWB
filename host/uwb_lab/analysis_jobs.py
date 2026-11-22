@@ -19,6 +19,7 @@ from .analysis import (
     AnalysisSample,
     Metric,
     describe,
+    direction_metrics,
     distribution_fit,
     pooled_power_spectrum,
 )
@@ -27,7 +28,7 @@ from .experiments import BatchRunner, sample_yield_pct
 from .radio import _settle
 
 logger = logging.getLogger(__name__)
-ANALYSIS_VERSION = "noise-7"
+ANALYSIS_VERSION = "noise-8"
 
 
 class AnalysisService:
@@ -213,8 +214,15 @@ class AnalysisService:
                     digest.update(line)
                     collect(run_id, json.loads(line))
         grouped: dict[str, list[AnalysisSample]] = {}
+        segment: dict[str, tuple[int, int | None]] = {}
         for run_id, sample in spectrum_samples:
-            grouped.setdefault(run_id, []).append(sample)
+            # A direction swap changes the initiator, whose clock and counter are unrelated to the other's.
+            index, board = segment.get(run_id, (0, None))
+            if board is not None and board != sample.board:
+                index += 1
+            segment[run_id] = (index, sample.board)
+            key = run_id if index == 0 else f"{run_id}~{index}"
+            grouped.setdefault(key, []).append(sample)
 
         def arrays(samples: list[AnalysisSample]):
             return (
@@ -232,6 +240,13 @@ class AnalysisService:
             if method == "statistics":
                 result = describe(values)
                 yield_pct = sample_yield_pct(snapshot["batch"], snapshot["runs"])
+                by_direction: dict[str, list[AnalysisSample]] = {}
+                for _, sample in collected:
+                    if sample.direction:
+                        by_direction.setdefault(sample.direction, []).append(sample)
+                result.metrics.extend(
+                    direction_metrics({name: arrays(items)[0] for name, items in by_direction.items()})
+                )
                 if yield_pct is not None and result.metrics:
                     result.metrics.append(
                         Metric(key="sample_yield_pct", label="Sample yield", value=yield_pct, unit="%")

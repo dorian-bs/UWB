@@ -159,8 +159,20 @@ UWB <id> SET <revision> <period_ms> <channel> <preamble> <data_rate> <tx_power>
 UWB <id> SET <revision> <period_ms> <channel> <preamble> <data_rate> <tx_power> <tx_ant_dly> <rx_ant_dly>
 UWB <id> SET <revision> <period_ms> <channel> <preamble> <data_rate> <tx_power> <tx_ant_dly> <rx_ant_dly> <jitter_ms>
 UWB <id> RESUME
+UWB <id> ROLE <TX|RX>
 UWB <id> DIAG <flags 0-15|OFF>
 ```
+
+`ROLE` switches a paused board between initiator and responder at run time (the compiled role is only
+the boot default; `invalid_command` identifies older firmware). The host swaps both boards while paused,
+verifies by `GET`, and resumes the responder first. **Direction** is `forward` while the board that
+started as initiator still initiates, otherwise `reverse`. The host tags every sample with `direction`
+from the initiator's `board` id; the range record itself is unchanged. Each initiator has its own clock
+and `seq`, so the host does not count a swap as a sequence gap and the PSD analysis treats every
+direction block of a run as a separate segment. Experiments accept `bidirectional` (swap every
+`swap_every_s`, min 5 s, each swap costs a few seconds without samples) and `alternate_runs` (even runs
+go the opposite way). Runs store `direction`, `swaps`, `direction_summaries`, `direction_offset_m`
+(forward - reverse bias) and statistics analysis adds per-direction bias/std and the offset.
 
 `DIAG` is a loss-investigation aid, accepted while running. `flags` is a bit mask; 0 is the
 normal behaviour (log lines queued from interrupts and drained by the main loop with JSON range
@@ -246,6 +258,7 @@ FastAPI's `/docs` lists the request schemas.
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /api/status`, `/api/samples` | Runtime health/state and recent samples |
+| `POST /api/direction/swap` | Exchange initiator/responder roles (demo: flips a flag) |
 | `POST /api/prior` | Apply a revisioned geometry prior |
 | `POST /api/recording/start`, `/stop` | Manual recording |
 | `POST /api/radio` | Apply `sampling_hz`, `channel`, `preamble`, `data_rate`, `tx_power` |

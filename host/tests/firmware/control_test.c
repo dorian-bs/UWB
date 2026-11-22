@@ -44,6 +44,8 @@ bool qorvo_settings_save(const qorvo_radio_state_t *state)
     return true;
 }
 void qorvo_control_pause(void) { pauses++; }
+static int role_calls;
+void qorvo_control_set_role(bool responder) { (void)responder; role_calls++; }
 bool qorvo_control_resume(void) { resumes++; return !fail_resume; }
 
 static uint32_t diag_flags = 99;
@@ -99,6 +101,23 @@ int main(void)
     feed("UWB 73 DIAG\n");
     expect("\"error\":\"invalid_command\"");
     assert(diag_calls == 2 && applies == 0 && pauses == 0);
+
+    /* ROLE switches initiator/responder, only while paused. */
+    feed("UWB 74 ROLE RX\n");
+    expect("\"error\":\"must_pause\"");
+    assert(role_calls == 0);
+    feed("UWB 75 PAUSE\n");
+    feed("UWB 76 ROLE XX\n");
+    expect("\"error\":\"invalid_config\"");
+    feed("UWB 77 ROLE RX\n");
+    expect("\"ok\":true");
+    expect("\"role\":\"rx\"");
+    assert(role_calls == 1);
+    feed("UWB 78 ROLE TX\n");
+    expect("\"role\":\"tx\"");
+    feed("UWB 79 RESUME\n");
+    pauses = 0;
+    resumes = 0;
 
     feed("UWB 43 SET 1 100 5 256 850 4294967295 12345 23456\n");
     expect("\"error\":\"must_pause\"");

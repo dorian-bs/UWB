@@ -79,6 +79,7 @@
           <button id="pause-view" type="button" aria-pressed="false">Pause view</button>
           <button id="reset-display" type="button">Reset display</button>
           <label class="check"><input id="secondary-plot" type="checkbox">Show Plot 2</label>
+          <label class="check"><input id="show-spectrogram" type="checkbox">Show spectrogram</label>
           <form id="recording-form" class="recording-form" aria-label="Recording">
             <input name="name" maxlength="80" value="experiment" aria-label="Session name" title="Session name">
             <button id="record-button" type="submit">REC</button>
@@ -195,6 +196,33 @@
         </section>
         <canvas id="residual-chart" aria-label="Plot 2: distance on left axis, error on right axis"></canvas>
       </div>
+      <div id="spectrogram-block" class="plot-block" hidden>
+        <div class="plot-heading">
+          <h2>Live spectrogram</h2>
+          <span id="spectrogram-summary" class="plot-note"></span>
+        </div>
+        <section class="plot-controls" aria-label="Spectrogram settings">
+          <details class="axis-settings" open>
+            <summary>Spectrogram parameters</summary>
+            <div class="plot-view-row spectrogram-row">
+              <label>Signal<select id="spectrogram-signal"></select></label>
+              <label>Window (samples)<input id="spectrogram-segment" type="number" min="16" max="512" step="1"></label>
+              <label>Step (samples)<input id="spectrogram-hop" type="number" min="1" max="256" step="1"></label>
+              <label>History (samples)<input id="spectrogram-history" type="number" min="64" max="2000" step="1"></label>
+              <label>Top frequency (Hz, 0 = Nyquist)<input id="spectrogram-maxhz" type="number" min="0" step="any"></label>
+              <label>Colour scale<select id="spectrogram-scale"></select></label>
+              <label>Height (px)<input id="spectrogram-height" type="number" min="180" max="600" step="10"></label>
+              <label class="check"><input id="spectrogram-auto" type="checkbox">Auto colour range</label>
+              <label>Colour min (dB)<input id="spectrogram-min" type="number" step="any"></label>
+              <label>Colour max (dB)<input id="spectrogram-max" type="number" step="any"></label>
+              <label class="check"><input id="spectrogram-peak" type="checkbox">Track dominant tone</label>
+            </div>
+          </details>
+          <p id="spectrogram-error" class="error" role="alert" hidden></p>
+        </section>
+        <canvas id="spectrogram-chart" aria-label="Live spectrogram: frequency against time, colour is power"></canvas>
+        <p class="plot-note">A longer window sharpens frequency resolution but reacts more slowly; a steady horizontal band is a periodic ranging error, a vertical stripe is a burst.</p>
+      </div>
       <div class="plot-block">
         <div class="plot-heading">
           <h2>Noise analysis</h2>
@@ -254,6 +282,8 @@
           </fieldset>
         </form>
         <button id="radio-refresh" type="button" disabled>Load current TX settings</button>
+        <button id="direction-swap" type="button" disabled>Swap TX / RX</button>
+        <p id="direction-state" class="plot-note" role="status">Direction: --</p>
         <p id="observed-rate" class="plot-note">-- samples/s</p>
         <p id="radio-result" class="plot-note" role="status"></p>
         <p id="radio-state" class="plot-note" role="status">Waiting for source status...</p>
@@ -364,6 +394,9 @@
             <label>Interval between runs (s)<input name="interval_s" type="number" min="0" step="any" value="0.5" required></label>
             <label>Start delay before each batch/run (s)<input name="start_delay_s" type="number" min="0" step="any" value="0" required></label>
             <label class="check"><input name="manual_start" type="checkbox"> Start each run manually</label>
+            <label class="check"><input name="bidirectional" type="checkbox"> Measure both directions in every run<button type="button" class="info" data-tip="Swaps which board initiates every N seconds inside each run, so each run holds forward and reverse samples (tagged per sample). Each swap pauses ranging for a few seconds. Needs firmware with the ROLE command on both boards." aria-label="Swaps the initiating board every N seconds inside each run.">i</button></label>
+            <label>Swap every (s)<input name="swap_every_s" type="number" min="5" step="any" value="30"></label>
+            <label class="check"><input name="alternate_runs" type="checkbox"> Alternate direction between runs<button type="button" class="info" data-tip="Run 1 uses the current direction, run 2 the opposite, and so on. Comparing the two directions separates a fixed direction-dependent offset (such as unequal antenna delays) from random noise." aria-label="Odd runs use the current direction and even runs the opposite.">i</button></label>
             <label>Notes<input name="notes" maxlength="200"></label>
           </fieldset>
           <p id="experiment-prior" class="plot-note">Set a distance or position prior above. <button type="button" class="info" data-tip="Prior and radio settings are locked for the whole batch. Interval measurements are saved but excluded from run analysis." aria-label="Prior and radio settings are locked for the whole batch. Interval measurements are saved but excluded from run analysis.">i</button></p>
@@ -417,6 +450,7 @@
 
   <script src="/experiments.js"></script>
   <script src="/analysis.js"></script>
+  <script src="/spectrogram.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

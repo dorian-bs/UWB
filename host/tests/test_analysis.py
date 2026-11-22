@@ -219,6 +219,21 @@ def test_gapped_pooling_is_sample_weighted_and_does_not_join_pauses():
     assert metrics["runs"] == 2
 
 
+def test_spectrum_keeps_a_line_for_every_run_of_a_long_batch():
+    import numpy as np
+
+    from uwb_lab.analysis import pooled_power_spectrum
+
+    rng = np.random.default_rng(3)
+    runs = []
+    for index in range(20):
+        sequences = np.arange(600)
+        runs.append((f"b-run-{index + 1:04d}", rng.normal(size=600), sequences * 100, sequences))
+    result = pooled_power_spectrum(runs)
+    lines = [curve for curve in result.plots[0].series if curve.label.startswith("Run ")]
+    assert len(lines) == 20
+
+
 def test_spectrum_grid_does_not_move_while_a_new_run_is_still_filling():
     import numpy as np
 
@@ -326,3 +341,19 @@ def test_gmm_recovers_seeded_components():
     np.testing.assert_allclose([row[0] for row in result.tables[0].rows], [0.75, 0.25], atol=0.03)
     assert distribution_fit(np.arange(5.0), 5, "gmm", 2, 0).status == "unavailable"
     json.dumps(result.model_dump(), allow_nan=False)
+
+
+def test_direction_metrics_report_offset_only_for_both_directions():
+    import numpy as np
+
+    from uwb_lab.analysis import direction_metrics
+
+    rng = np.random.default_rng(1)
+    forward = rng.normal(0.10, 0.02, 200)
+    reverse = rng.normal(0.00, 0.02, 200)
+    result = direction_metrics({"forward": forward, "reverse": reverse})
+    metrics = {metric.key: metric.value for metric in result}
+    assert metrics["direction_offset_m"] == pytest.approx(0.10, abs=0.01)
+    assert metrics["bidirectional_bias_m"] == pytest.approx(0.05, abs=0.01)
+    assert metrics["direction_offset_z"] > 10
+    assert direction_metrics({"forward": forward}) == []

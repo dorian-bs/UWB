@@ -71,6 +71,7 @@ class AnalysisSample(BaseModel):
     corrected_m: float
     expected_m: float | None = None
     prior_revision: int | None = None
+    direction: str | None = None
     valid: bool = Field(strict=True)
 
 
@@ -225,6 +226,48 @@ def describe(values: NDArray[np.float64]) -> AnalysisResult:
         )
     )
     return AnalysisResult(metrics=metrics)
+
+
+def direction_metrics(by_direction: dict[str, NDArray[np.float64]]) -> list[Metric]:
+    """Per-direction bias/spread and the forward-reverse offset, when both directions were measured."""
+    usable = {name: values for name, values in by_direction.items() if len(values) > 1}
+    if len(usable) < 2 or not {"forward", "reverse"} <= usable.keys():
+        return []
+    metrics = []
+    for name in ("forward", "reverse"):
+        values = usable[name]
+        metrics += [
+            Metric(key=f"{name}_count", label=f"{name.title()} samples", value=len(values)),
+            Metric(
+                key=f"{name}_bias_m", label=f"{name.title()} bias", value=float(np.mean(values)), unit="m"
+            ),
+            Metric(
+                key=f"{name}_std_m",
+                label=f"{name.title()} standard deviation",
+                value=float(np.std(values, ddof=1)),
+                unit="m",
+            ),
+        ]
+    forward, reverse = usable["forward"], usable["reverse"]
+    offset = float(np.mean(forward) - np.mean(reverse))
+    error = math.sqrt(np.var(forward, ddof=1) / len(forward) + np.var(reverse, ddof=1) / len(reverse))
+    metrics.append(Metric(key="direction_offset_m", label="Forward - reverse bias", value=offset, unit="m"))
+    metrics.append(
+        Metric(
+            key="direction_offset_z",
+            label="Offset in standard errors (samples assumed independent)",
+            value=offset / error if error else None,
+        )
+    )
+    metrics.append(
+        Metric(
+            key="bidirectional_bias_m",
+            label="Bidirectional bias (mean of both)",
+            value=float((np.mean(forward) + np.mean(reverse)) / 2),
+            unit="m",
+        )
+    )
+    return metrics
 
 
 @dataclass
@@ -420,7 +463,7 @@ SPECTRUM_SEGMENT = 256
 SPECTRUM_MIN_SAMPLES = 32
 # A window whose strongest line is 12 dB above its own median is far outside what white noise produces.
 NARROWBAND_RATIO = 16.0
-MAX_RUN_LINES = 12
+MAX_RUN_LINES = 60
 MAX_SPECTROGRAM_COLUMNS = 240
 ACF_LAGS = 20
 
@@ -522,8 +565,10 @@ def _autocorrelation(
 
 
 def _run_label(run_id: str) -> str:
-    match = re.search(r"(?:^|-)run-(\d+)$", run_id)
-    return f"#{int(match.group(1))}" if match else run_id
+    match = re.search(r"(?:^|-)run-(\d+)(?:~(\d+))?$", run_id)
+    if not match:
+        return run_id
+    return f"#{int(match.group(1))}" + (f".{match.group(2)}" if match.group(2) else "")
 
 
 def _spectrogram_heatmap(

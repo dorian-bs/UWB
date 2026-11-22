@@ -135,7 +135,8 @@ def load_samples(
                             continue
             if not records:
                 continue
-            df = pd.DataFrame(records).reindex(columns=[*RECORD_COLUMNS, *DIAGNOSTICS, "ipatov_power"])
+            columns = [*RECORD_COLUMNS, *DIAGNOSTICS, "ipatov_power", "direction"]
+            df = pd.DataFrame(records).reindex(columns=columns)
             n_raw = len(df)
             df = df[df["valid"].astype(bool)].copy()
             df["batch_id"], df["run_id"] = m["batch_id"], r["run_id"]
@@ -152,7 +153,8 @@ def load_samples(
                     "diag_coverage": float(df[DIAGNOSTICS[0]].notna().mean()) if len(df) else 0.0,
                 }
             )
-    keep = ["batch_id", "run_id", "v", "seq", "t_s", "raw_m", "err_m", *DIAGNOSTICS, "ipatov_power"]
+    keep = ["batch_id", "run_id", "v", "seq", "t_s", "raw_m", "err_m", *DIAGNOSTICS]
+    keep += ["ipatov_power", "direction"]
     samples = pd.concat(frames, ignore_index=True)
     samples = samples[[c for c in keep if c in samples.columns]]
     return pd.DataFrame(run_rows), samples

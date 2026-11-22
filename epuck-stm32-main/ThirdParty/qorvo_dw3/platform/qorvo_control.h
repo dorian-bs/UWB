@@ -38,6 +38,8 @@ const qorvo_radio_state_t *qorvo_control_state(void);
 /* Fixed platform hooks; no radio or transmit work happens in USB callbacks. */
 void qorvo_control_read(qorvo_radio_state_t *state);
 void qorvo_control_pause(void);
+/* Called only while paused: switch between initiator (false) and responder (true) at run time. */
+void qorvo_control_set_role(bool responder);
 bool qorvo_control_apply(const qorvo_radio_state_t *requested);
 bool qorvo_control_resume(void);
 bool qorvo_control_send(const char *data, size_t len);

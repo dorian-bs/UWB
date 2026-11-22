@@ -313,6 +313,9 @@ def state_fields(state: dict[str, Any]) -> tuple[str, ...]:
 class RadioControl:
     def __init__(self, tx: Board, rx: Board, recorder: SessionRecorder | None = None) -> None:
         self.boards = {"tx": tx, "rx": rx}
+        # "forward" means the board that started as initiator still is; "reverse" is the swapped state.
+        self.forward_initiator = tx
+        self.board_ids: dict[str, int] = {}
         self.recorder = recorder
         self.lock = asyncio.Lock()
         self.busy = False
@@ -335,9 +338,21 @@ class RadioControl:
             "supported": True,
             "ready": bool(ready),
             "busy": self.busy,
+            "direction": self.direction,
             "boards": boards,
             "last_error": self.last_error,
         }
+
+    @property
+    def direction(self) -> str:
+        return "forward" if self.boards["tx"] is self.forward_initiator else "reverse"
+
+    def direction_for(self, initiator_board: int) -> str | None:
+        """Direction of a range record, from the id of the board that initiated it."""
+        for direction, board_id in self.board_ids.items():
+            if board_id == initiator_board:
+                return direction
+        return None
 
     def record(self, event: str, error: str | None = None) -> None:
         if self.recorder is not None:
@@ -355,6 +370,9 @@ class RadioControl:
                 raise ControlError(f"Expected {role} board, received {states[role]['role']}")
         if states["tx"]["board"] == states["rx"]["board"]:
             raise ControlError("The two boards must have distinct board IDs")
+        forward_role = "tx" if self.boards["tx"] is self.forward_initiator else "rx"
+        reverse_role = "rx" if forward_role == "tx" else "tx"
+        self.board_ids = {"forward": states[forward_role]["board"], "reverse": states[reverse_role]["board"]}
         return states
 
     async def refresh(self) -> None:
@@ -423,6 +441,67 @@ class RadioControl:
             except ControlError as error:
                 errors.append(f"{role}: state unknown: {error}")
         return "rollback failed; reachable boards left paused; " + "; ".join(errors)
+
+    async def _assign_roles(self, boards: dict[str, Board]) -> None:
+        for role, board in boards.items():
+            board.role = role  # type: ignore[attr-defined]
+            await board.command("ROLE", role.upper())
+        self.boards = boards
+
+    async def swap_roles(self) -> dict[str, Any]:
+        """Exchange the initiator and responder boards, then restart them as they were."""
+        if self.busy:
+            raise ControlError("Another radio operation is in progress")
+        async with self.lock:
+            self.busy = True
+            original = dict(self.boards)
+            swapped = {"tx": original["rx"], "rx": original["tx"]}
+            changing = False
+            try:
+                previous = await self._query()
+                was_running = all(state["running"] for state in previous.values())
+                if not all(previous["tx"][key] == previous["rx"][key] for key in DEVICE_FIELDS):
+                    raise ControlError("Both boards must have identical settings before swapping roles")
+                self.record("before")
+                changing = True
+                await self._pause()
+                try:
+                    await self._assign_roles(swapped)
+                except ControlError as error:
+                    if "invalid_command" in str(error):
+                        raise ControlError(
+                            "Board firmware does not support ROLE; reflash both boards"
+                        ) from error
+                    raise
+                actual = await self._query()
+                for role, state in actual.items():
+                    if state["running"]:
+                        raise ControlError(f"{role}: board resumed during role swap")
+                if was_running:
+                    await self._resume(actual)
+                self.last_error = None
+                self.record("swapped")
+                return self.status()
+            except (ControlError, asyncio.CancelledError) as error:
+                errors = []
+                if changing:
+                    # Return both boards to their original roles and leave them stopped.
+                    for role, board in original.items():
+                        try:
+                            await board.command("PAUSE")
+                            board.role = role  # type: ignore[attr-defined]
+                            await board.command("ROLE", role.upper())
+                        except ControlError as inner:
+                            errors.append(str(inner))
+                    self.boards = original
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                suffix = "; boards left paused" if changing else ""
+                self.last_error = f"{error}{suffix}" + (f" ({'; '.join(errors)})" if errors else "")
+                self.record("failed", self.last_error)
+                raise ControlError(self.last_error) from error
+            finally:
+                self.busy = False
 
     async def apply(self, config: RadioConfig) -> dict[str, Any]:
         return await self._apply(config)
