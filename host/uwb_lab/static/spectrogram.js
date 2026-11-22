@@ -62,21 +62,28 @@ function computeSpectrogram(samples, settings) {
   points = points.slice(start);
   if (points.length < segment) return null;
   const deltas = points.slice(1).map((sample, index) => sample.time_ms - points[index].time_ms);
-  const period = median(deltas) / 1000;
-  if (!(period > 0)) return null;
+  // The period is snapped to a coarse (4 %) grid of whole milliseconds, so jitter or a few lost exchanges
+  // do not move the frequency bins or the window grid from one update to the next.
+  const measuredMs = median(deltas);
+  const periodMs = Math.max(1, Math.round(1.04 ** Math.round(Math.log(measuredMs) / Math.log(1.04))));
+  if (!(measuredMs > 0)) return null;
+  const period = periodMs / 1000;
   const fs = 1 / period, width = segment * period, resolution = fs / segment, nyquist = fs / 2;
   const topHz = settings.maxHz > 0 ? Math.min(settings.maxHz, nyquist) : nyquist;
   const bins = Math.max(1, Math.min(Math.floor(topHz / resolution), segment / 2));
   const stride = Math.max(1, Math.ceil(bins / SPECTROGRAM_MAX_FREQUENCIES));
   const frequencies = [];
   for (let bin = 1; bin <= bins; bin += stride) frequencies.push(bin * resolution);
-  const seconds = points.map((sample) => (sample.time_ms - points[0].time_ms) / 1000);
+  const seconds = points.map((sample) => sample.time_ms / 1000);
   const last = seconds.at(-1);
   const columns = [], times = [];
-  // Newest window ends on the newest sample, so the right edge always shows "now".
-  const step = hop * period;
+  // Windows end on a fixed grid in device time, so a window keeps exactly the same samples (and the
+  // same spectrum) as new data arrives; only the newest column is added, none is re-cut.
+  const stepMs = hop * periodMs, step = stepMs / 1000;
   let skipped = 0;
-  for (let end = last; end - width >= -1e-9; end -= step) {
+  for (let endMs = Math.floor(points.at(-1).time_ms / stepMs) * stepMs; ; endMs -= stepMs) {
+    const end = endMs / 1000;
+    if (end - width < seconds[0] - 1e-9) break;
     if (columns.length >= SPECTROGRAM_MAX_COLUMNS) break;
     let low = 0, high = seconds.length;
     while (low < high) { const mid = (low + high) >> 1; if (seconds[mid] < end - width) low = mid + 1; else high = mid; }
@@ -135,12 +142,24 @@ function spectrogramImage(model, settings) {
   if (settings.auto) {
     min = percentile(sorted, 0.01); max = Math.max(percentile(sorted, 0.997), min + 3);
   }
-  // The dominant tone of each window, kept only when it clearly stands out from that window's median.
+  // The dominant tone of each window. A new track needs a clear lift (6 dB over the window median);
+  // an existing one is followed through the bins around it down to 3 dB so it does not flicker.
+  let previous = -1;
   const peaks = db.map((row) => {
+    const rowMedian = median(row);
     let best = 0;
     row.forEach((value, slot) => { if (value > row[best]) best = slot; });
-    const lift = row[best] - median(row);
-    return lift >= 6 ? { frequency: frequencies[best], lift } : null;
+    let slot = -1;
+    if (previous >= 0) {
+      let near = previous;
+      for (let k = Math.max(0, previous - 2); k <= Math.min(row.length - 1, previous + 2); k++) {
+        if (row[k] > row[near]) near = k;
+      }
+      if (row[near] - rowMedian >= 3 && row[near] >= row[best] - 3) slot = near;
+    }
+    if (slot < 0 && row[best] - rowMedian >= 6) slot = best;
+    previous = slot;
+    return slot < 0 ? null : { frequency: frequencies[slot], lift: row[slot] - rowMedian };
   });
   return { db, min, max, peaks };
 }
@@ -193,7 +212,12 @@ function drawSpectrogram(canvas, samples, settings, theme, hover = null) {
     ctx.beginPath();
     let drawing = false;
     image.peaks.forEach((peak, column) => {
-      if (!peak) { drawing = false; return; }
+      if (!peak) {
+        // Bridge gaps of up to two windows so the track does not break on a weak window.
+        const next = image.peaks.slice(column + 1, column + 3).some(Boolean);
+        if (!next) drawing = false;
+        return;
+      }
       const x = area.left + (column + 0.5) / model.columns.length * (area.right - area.left), y = py(peak.frequency);
       if (drawing) ctx.lineTo(x, y); else { ctx.moveTo(x, y); drawing = true; }
     });

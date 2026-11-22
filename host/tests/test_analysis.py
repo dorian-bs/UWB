@@ -83,7 +83,7 @@ def test_every_distribution_fit_draws_histogram_plus_curve_and_compares_models()
         assert {metric.key for metric in result.metrics} == {"log_likelihood", "aic", "bic", "ks"}
         json.dumps(result.model_dump(), allow_nan=False)
     comparison = result.tables[1]
-    assert len(comparison.rows) == len(FITS)
+    assert len(comparison.rows) == len(FITS) - 1  # the automatic-size mixture is only fitted on request
     aics = [row[1] for row in comparison.rows]
     assert aics == sorted(aics)
     assert comparison.rows[0][0].startswith("Log-normal") or comparison.rows[0][0].startswith("Skew")
@@ -327,6 +327,21 @@ def test_gapped_spectrum_handles_constants_but_still_rejects_resets_and_short_ru
     assert "reset" in reset.reason.lower()
 
 
+def test_gmm_auto_picks_the_smallest_adequate_mixture():
+    import numpy as np
+
+    from uwb_lab.analysis import distribution_fit
+
+    rng = np.random.default_rng(7)
+    one = distribution_fit(rng.normal(0.02, 0.01, 1500), 30, "gmm_auto", 2, 0)
+    assert one.status == "ok" and len(one.tables[0].rows) == 1
+    two = np.concatenate([rng.normal(-0.04, 0.005, 1500), rng.normal(0.06, 0.008, 700)])
+    result = distribution_fit(two, 30, "gmm_auto", 2, 0)
+    assert result.status == "ok"
+    assert len(result.tables[0].rows) == 2
+    assert any("Auto size picked 2" in note for note in result.warnings)
+
+
 def test_gmm_recovers_seeded_components():
     import numpy as np
 
@@ -357,3 +372,51 @@ def test_direction_metrics_report_offset_only_for_both_directions():
     assert metrics["bidirectional_bias_m"] == pytest.approx(0.05, abs=0.01)
     assert metrics["direction_offset_z"] > 10
     assert direction_metrics({"forward": forward}) == []
+
+
+def test_autocorrelation_ignores_the_offset_between_directions():
+    import numpy as np
+
+    from uwb_lab.analysis import _autocorrelation
+
+    rng = np.random.default_rng(2)
+    series = []
+    for block in range(20):
+        offset = 0.05 if block % 2 == 0 else -0.05
+        series.append((offset + rng.normal(0, 0.01, 300), np.arange(300, dtype=np.int64)))
+    rho, limit = _autocorrelation(series, list(range(1, 11)))
+    assert max(abs(value) for value in rho) < 3 * limit
+
+
+def test_autocorrelation_long_lags_show_the_negative_lobe_of_a_slow_oscillation():
+    import numpy as np
+
+    from uwb_lab.analysis import ACF_LAGS, _autocorrelation
+
+    rng = np.random.default_rng(4)
+    index = np.arange(4000)
+    values = 0.02 * np.sin(2 * np.pi * index / 600) + rng.normal(0, 0.01, index.size)
+    rho, _ = _autocorrelation([(values, index.astype(np.int64))], ACF_LAGS)
+    by_lag = dict(zip(ACF_LAGS, rho, strict=True))
+    assert by_lag[1] > 0.5
+    assert by_lag[min(ACF_LAGS, key=lambda lag: abs(lag - 300))] < -0.3
+
+
+def test_acf_highpass_removes_slow_wander_but_keeps_short_structure():
+    import numpy as np
+
+    from uwb_lab.analysis import pooled_power_spectrum
+
+    rng = np.random.default_rng(2)
+    index = np.arange(3000)
+    values = 0.02 * np.sin(2 * np.pi * index / 1500) + rng.normal(0, 0.01, index.size)
+    run = [("run", values, index * 25, index.astype(np.int64))]
+
+    def lag_one(window):
+        plot = next(p for p in pooled_power_spectrum(run, window).plots if p.title == "Autocorrelation")
+        return plot.series[0].y[0], plot.y_label
+
+    raw, raw_label = lag_one(0)
+    filtered, label = lag_one(60)
+    assert raw > 0.5 and abs(filtered) < 0.1
+    assert "high-passed" in label and "high-passed" not in raw_label

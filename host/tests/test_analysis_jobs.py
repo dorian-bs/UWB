@@ -361,3 +361,55 @@ def test_terminal_batch_state_bypasses_stale_live_throttle(tmp_path):
         await service.close()
 
     asyncio.run(scenario())
+
+
+def test_split_directions_gives_one_distribution_and_spectrum_per_direction(tmp_path):
+    from uwb_lab.analysis import AnalysisRequest
+    from uwb_lab.analysis_jobs import AnalysisService
+
+    async def scenario():
+        runner = archive(tmp_path)
+        batch_id = runner.status()["batch_id"]
+        batch = runner.load_batch(batch_id)
+        rng = np.random.default_rng(3)
+        for run in batch["runs"]:
+            path = runner.batch_path(batch_id) / run["session"] / "telemetry.ndjson"
+            template = json.loads(path.read_text().splitlines()[0])
+            with path.open("w") as stream:
+                for block in range(4):
+                    forward = block % 2 == 0
+                    for index in range(150):
+                        offset = 0.05 if forward else -0.05
+                        sample = {
+                            **template,
+                            "board": 1 if forward else 2,
+                            "direction": "forward" if forward else "reverse",
+                            "seq": block * 1000 + index,
+                            "time_ms": (block * 150 + index) * 100,
+                            "corrected_m": 2 + offset + float(rng.normal(0, 0.01)),
+                        }
+                        stream.write(json.dumps(sample) + "\n")
+        outputs = {}
+        for split in (False, True):
+            service = AnalysisService(runner)
+            job = service.submit(
+                AnalysisRequest(
+                    batch_id=batch_id, methods=["distribution", "psd"], fit="gaussian", split_directions=split
+                )
+            )
+            await service.close()
+            outputs[split] = service.get(job["job_id"])["output"]["results"]
+        return outputs
+
+    outputs = asyncio.run(scenario())
+    assert [item["direction"] for item in outputs[False]] == [None, None]
+    split = [(item["method"], item["direction"]) for item in outputs[True]]
+    assert split == [
+        ("distribution", "forward"),
+        ("distribution", "reverse"),
+        ("psd", "forward"),
+        ("psd", "reverse"),
+    ]
+    parameters = {row[0]: row[1] for row in outputs[True][0]["result"]["tables"][0]["rows"]}
+    assert parameters["Mean (m)"] == pytest.approx(0.05, abs=0.01)
+    assert {row[0]: row[1] for row in outputs[True][1]["result"]["tables"][0]["rows"]}["Mean (m)"] < 0

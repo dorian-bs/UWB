@@ -472,6 +472,36 @@ test("spectrogram finds a steady tone, also with lost exchanges", () => {
   }
 });
 
+test("spectrogram windows keep their spectrum as new samples arrive", () => {
+  const settings = spectrogram.validateSpectrogramSettings({ segment: 64, hop: 8, history: 800 });
+  const samples = toneSamples(500, {});
+  const short = spectrogram.computeSpectrogram(samples.slice(0, 403), settings);
+  const long = spectrogram.computeSpectrogram(samples.slice(0, 443), settings);
+  assert.ok(short.columns.length > 20);
+  const shift = long.columns.length - short.columns.length;
+  assert.equal(shift, 5);
+  short.columns.forEach((row, index) => assert.deepEqual(Array.from(long.columns[index]), Array.from(row)));
+});
+
+test("spectrogram frequency bins ignore sampling jitter and lost exchanges", () => {
+  const settings = spectrogram.validateSpectrogramSettings({ segment: 64, hop: 8, history: 800, maxHz: 4 });
+  const clean = spectrogram.computeSpectrogram(toneSamples(400, {}), settings);
+  const jittery = toneSamples(400, { drop: (index) => index % 7 === 3 }).map((sample, index) => ({
+    ...sample, time_ms: sample.time_ms + (index % 3),
+  }));
+  const rough = spectrogram.computeSpectrogram(jittery, settings);
+  assert.deepEqual(rough.frequencies, clean.frequencies);
+});
+
+test("spectrogram tone track stays attached through a weak stretch", () => {
+  const settings = spectrogram.validateSpectrogramSettings({ segment: 64, hop: 8, history: 800 });
+  const samples = toneSamples(600, {}).map((sample, index) => (
+    index >= 300 && index < 340 ? { ...sample, residual_m: sample.residual_m * 0.3 } : sample
+  ));
+  const image = spectrogram.spectrogramImage(spectrogram.computeSpectrogram(samples, settings), settings);
+  assert.ok(image.peaks.filter(Boolean).length >= image.peaks.length - 1, JSON.stringify(image.peaks.map(Boolean)));
+});
+
 test("spectrogram waits for a full window and ignores samples before a device restart", () => {
   const settings = spectrogram.validateSpectrogramSettings({ segment: 32, hop: 4, history: 200 });
   assert.equal(spectrogram.computeSpectrogram(toneSamples(31), settings), null);

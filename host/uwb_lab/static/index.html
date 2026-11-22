@@ -202,7 +202,7 @@
           <span id="spectrogram-summary" class="plot-note"></span>
         </div>
         <section class="plot-controls" aria-label="Spectrogram settings">
-          <details class="axis-settings" open>
+          <details class="axis-settings">
             <summary>Spectrogram parameters</summary>
             <div class="plot-view-row spectrogram-row">
               <label>Signal<select id="spectrogram-signal"></select></label>
@@ -416,18 +416,21 @@
               <option value="auto">Auto (best AIC per dataset)</option>
               <option value="gaussian">Gaussian</option>
               <option value="gmm">Gaussian mixture (GMM)</option>
+              <option value="gmm_auto">Gaussian mixture, automatic size</option>
               <option value="lognormal">Log-normal (shifted)</option>
               <option value="student_t">Student-t</option>
               <option value="laplace">Laplace</option>
               <option value="skew_normal">Skew-normal</option>
             </select>
           </label>
+          <label class="check"><input name="split_directions" type="checkbox">Separate forward / reverse in histogram and spectrum</label>
           <label class="check"><input name="compare_show_fits" type="checkbox">Show fitted curves in batch comparison</label>
           <details><summary>Method parameters</summary>
             <div class="form-fields">
               <label>Histogram bins<input name="histogram_bins" type="number" min="1" max="200" value="30" required></label>
               <label>GMM components (GMM model)<input name="components" type="number" min="1" max="6" value="2" required></label>
-              <label>GMM random seed (GMM model)<input name="seed" type="number" min="0" max="4294967295" value="0" required></label>
+              <label title="Subtract a running mean of this many samples before the autocorrelation, to look past slow drift. 0 = off">Autocorrelation high-pass window (samples, 0 = off)<input name="acf_highpass" type="number" min="0" max="2000" value="0" required></label>
+              <label>GMM random seed (GMM models)<input name="seed" type="number" min="0" max="4294967295" value="0" required></label>
             </div>
           </details>
           <button id="analysis-full" type="button">Recompute full closed dataset</button>

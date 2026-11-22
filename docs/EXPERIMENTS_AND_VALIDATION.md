@@ -59,8 +59,9 @@ source fingerprint, outcomes, prior references, seed and library versions.
 | --- | --- |
 | Summary | Count, signed bias, sample standard deviation (`ddof=1`), RMSE and linear-interpolated P95 absolute error |
 | Distribution fit | Density-normalized histogram with one maximum-likelihood fit chosen by the user: Gaussian, GMM, shifted log-normal, Student-t, Laplace or skew-normal; mean log likelihood, AIC, BIC and KS distance, plus a comparison of all models. Degenerate constant data is flagged |
+| GMM, automatic size (fit option) | Fits 1-6 components and keeps the smallest mixture whose BIC is not beaten by a larger one by more than 2 points; the BIC per size is listed in the notes |
 | GMM (fit option) | 1-6 components, fixed seed, five initializations, maximum 500 iterations, covariance regularization `1e-10 m²`; convergence, weights/means/spreads |
-| Spectrum | Pooled PSD density (m²/Hz) with 95% band, one thin line per run (up to 60 runs) and noise floor; spectrogram over the recorded time; autocorrelation (lags 1-20, ±1.96/√N). Uses every recorded run of the batch regardless of scope |
+| Spectrum | Pooled PSD density (m²/Hz) with 95% band, one thin line per run (up to 60 runs) and noise floor; spectrogram over the recorded time; autocorrelation (optional running-mean high-pass window in the method parameters removes slow drift; lags 1-20 dense, then geometric up to 2000 on a log axis so slow oscillations show their negative lobe; ±1.96/√N). Uses every recorded run of the batch regardless of scope |
 
 Spectrum comparison (browser-side, from the two batches' pooled PSD results): both
 spectra are interpolated onto the coarser frequency grid over their overlapping range and

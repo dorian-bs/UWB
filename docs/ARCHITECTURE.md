@@ -138,7 +138,7 @@ run states, prior revisions, analysis version (`noise-3`), and library versions.
 No database, task-queue service, or plugin registry is involved.
 
 NumPy/SciPy/scikit-learn implement statistics, the histogram with a selectable
-distribution fit (Gaussian, GMM, log-normal, Student-t, Laplace, skew-normal)
+distribution fit (Gaussian, GMM (fixed or automatic size), log-normal, Student-t, Laplace, skew-normal)
 and the spectrum. The spectrum always pools every recorded run of the batch,
 whatever the scope selection. Samples are pooled by count, not by averaging run means.
 Spectra stay within run boundaries and are always PSD densities (m²/Hz): regular
@@ -172,7 +172,9 @@ and `seq`, so the host does not count a swap as a sequence gap and the PSD analy
 direction block of a run as a separate segment. Experiments accept `bidirectional` (swap every
 `swap_every_s`, min 5 s, each swap costs a few seconds without samples) and `alternate_runs` (even runs
 go the opposite way). Runs store `direction`, `swaps`, `direction_summaries`, `direction_offset_m`
-(forward - reverse bias) and statistics analysis adds per-direction bias/std and the offset.
+(forward - reverse bias) and statistics analysis adds per-direction bias/std and the offset. The dashboard shows both directions in a symmetric side-by-side table
+(samples, bias, std, RMSE, P95). The analysis setting `split_directions` replaces the pooled
+distribution and spectrum by one result per direction (`direction` field of each result).
 
 `DIAG` is a loss-investigation aid, accepted while running. `flags` is a bit mask; 0 is the
 normal behaviour (log lines queued from interrupts and drained by the main loop with JSON range

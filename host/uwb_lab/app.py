@@ -435,6 +435,15 @@ async def dual_serial_acquisition() -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def bounded(awaitable: Any, name: str, timeout: float = 5.0) -> None:
+    """Wait for a shutdown step, but never let a stuck one keep the server from exiting."""
+    task = asyncio.ensure_future(awaitable)
+    done, _ = await asyncio.wait({task}, timeout=timeout)
+    if not done:
+        logger.warning("Shutdown: %s did not finish within %.0f s; abandoning it", name, timeout)
+        task.cancel()
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     if runtime.analysis.closing:
@@ -450,14 +459,14 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             runtime.last_error = f"Shutdown recording failure: {error}"
             logger.exception("Cannot finalize experiment during shutdown")
         if runtime.experiment_task is not None:
-            await runtime.experiment_task
+            await bounded(runtime.experiment_task, "experiment")
         try:
-            await runtime.analysis.close()
+            await bounded(runtime.analysis.close(), "analysis")
         finally:
             if runtime.task is not None:
                 runtime.task.cancel()
                 with suppress(asyncio.CancelledError):
-                    await runtime.task
+                    await bounded(runtime.task, "acquisition")
             if runtime.recorder.active:
                 runtime.recorder.stop()
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 
 
 def main() -> None:
@@ -51,6 +52,10 @@ def main() -> None:
     from .app import app
 
     uvicorn.run(app, host=args.host, port=args.port)
+    # Recordings are finalised by now; do not wait for worker threads stuck in serial or analysis calls.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":

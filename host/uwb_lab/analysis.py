@@ -10,7 +10,7 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from scipy import signal, stats
+from scipy import ndimage, signal, stats
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.mixture import GaussianMixture
 
@@ -26,6 +26,7 @@ METHODS = {
 FITS = {
     "gaussian": "Gaussian",
     "gmm": "Gaussian mixture",
+    "gmm_auto": "Gaussian mixture (auto size)",
     "lognormal": "Log-normal (shifted)",
     "student_t": "Student-t",
     "laplace": "Laplace",
@@ -47,11 +48,15 @@ class AnalysisRequest(BaseModel):
     mode: Literal["cumulative", "full"] = "cumulative"
     field: Literal["raw_m", "corrected_m"] = "corrected_m"
     methods: list[Literal["statistics", "distribution", "psd"]] = Field(default_factory=lambda: list(METHODS))
-    fit: Literal["auto", "gaussian", "gmm", "lognormal", "student_t", "laplace", "skew_normal"] = "gaussian"
+    fit: Literal[
+        "auto", "gaussian", "gmm", "gmm_auto", "lognormal", "student_t", "laplace", "skew_normal"
+    ] = "gaussian"
     histogram_bins: int = Field(default=30, ge=1, le=200, strict=True)
     components: int = Field(default=2, ge=1, le=6, strict=True)
     seed: int = Field(default=0, ge=0, le=2**32 - 1, strict=True)
     compare_show_fits: bool = False
+    split_directions: bool = False
+    acf_highpass: int = Field(default=0, ge=0, le=2000, strict=True)
 
     @model_validator(mode="after")
     def check_scope(self) -> AnalysisRequest:
@@ -247,6 +252,18 @@ def direction_metrics(by_direction: dict[str, NDArray[np.float64]]) -> list[Metr
                 value=float(np.std(values, ddof=1)),
                 unit="m",
             ),
+            Metric(
+                key=f"{name}_rmse_m",
+                label=f"{name.title()} RMSE",
+                value=float(np.sqrt(np.mean(np.square(values)))),
+                unit="m",
+            ),
+            Metric(
+                key=f"{name}_p95_abs_m",
+                label=f"{name.title()} P95 absolute error",
+                value=float(np.quantile(np.abs(values), 0.95)),
+                unit="m",
+            ),
         ]
     forward, reverse = usable["forward"], usable["reverse"]
     offset = float(np.mean(forward) - np.mean(reverse))
@@ -364,6 +381,32 @@ def _gmm_candidate(values: NDArray[np.float64], components: int, seed: int) -> C
     )
 
 
+MAX_AUTO_COMPONENTS = 6
+
+
+def _gmm_auto_candidate(values: NDArray[np.float64], seed: int) -> Candidate | str:
+    """Smallest Gaussian mixture that BIC cannot improve by adding more components."""
+    best: tuple[float, int, Candidate] | None = None
+    trace: list[str] = []
+    for components in range(1, MAX_AUTO_COMPONENTS + 1):
+        outcome = _gmm_candidate(values, components, seed)
+        if isinstance(outcome, str):
+            break
+        bic = outcome.k * math.log(len(values)) - 2 * outcome.log_likelihood
+        trace.append(f"{components}: {bic:.1f}")
+        # A larger mixture must beat the smaller one by more than 2 BIC points to be worth keeping.
+        if best is None or bic < best[0] - 2:
+            best = (bic, components, outcome)
+    if best is None:
+        return "Too few samples or distinct values for this mixture"
+    candidate = best[2]
+    candidate.label = f"{FITS['gmm_auto']} ({best[1]})"
+    candidate.notes = [
+        f"Auto size picked {best[1]} Gaussian component(s) by BIC (BIC per size: {', '.join(trace)})"
+    ] + candidate.notes
+    return candidate
+
+
 def distribution_fit(
     values: NDArray[np.float64], bins: int, fit: str, components: int, seed: int
 ) -> AnalysisResult:
@@ -388,8 +431,14 @@ def distribution_fit(
     candidates: dict[str, Candidate] = {}
     skipped: list[str] = []
     for name in FITS:
-        if name == "gmm":
-            outcome = _gmm_candidate(values, components, seed)
+        if name == "gmm_auto" and fit not in ("auto", "gmm_auto"):
+            continue
+        if name in ("gmm", "gmm_auto"):
+            outcome = (
+                _gmm_candidate(values, components, seed)
+                if name == "gmm"
+                else _gmm_auto_candidate(values, seed)
+            )
             if isinstance(outcome, str):
                 skipped.append(f"{FITS[name]}: {outcome}")
             else:
@@ -465,7 +514,10 @@ SPECTRUM_MIN_SAMPLES = 32
 NARROWBAND_RATIO = 16.0
 MAX_RUN_LINES = 60
 MAX_SPECTROGRAM_COLUMNS = 240
-ACF_LAGS = 20
+# Dense short lags show sample-to-sample whiteness; geometric long lags reveal slow oscillations, which only
+# turn negative after half a period (tens of seconds).
+ACF_LAGS = [*range(1, 21), *sorted({int(round(20 * 1.12**step)) for step in range(1, 60)} - set(range(21)))]
+ACF_MAX_LAG = 2000
 
 
 def power_spectrum(
@@ -474,7 +526,7 @@ def power_spectrum(
     return pooled_power_spectrum([("Run", values, time_ms, seq)])
 
 
-def pooled_power_spectrum(runs: list[SpectrumRun]) -> AnalysisResult:
+def pooled_power_spectrum(runs: list[SpectrumRun], acf_highpass: int = 0) -> AnalysisResult:
     eligible = [run for run in runs if len(run[1]) >= SPECTRUM_MIN_SAMPLES]
     if not eligible:
         return AnalysisResult(
@@ -485,7 +537,7 @@ def pooled_power_spectrum(runs: list[SpectrumRun]) -> AnalysisResult:
     longest = max(len(run[1]) for run in eligible)
     segment = min(SPECTRUM_SEGMENT, max(SPECTRUM_MIN_SAMPLES, longest // 2))
     usable = [run for run in eligible if len(run[1]) >= segment]
-    result = _pooled_spectrum(usable, segment)
+    result = _pooled_spectrum(usable, segment, acf_highpass)
     if result.status == "ok":
         kept = {run[0] for run in usable}
         left_out = [run[0] for run in runs if run[0] not in kept]
@@ -540,28 +592,37 @@ def _gapped_windows(values: NDArray[np.float64], times: NDArray[np.int64], fs: f
 
 
 def _autocorrelation(
-    series: list[tuple[NDArray[np.float64], NDArray[np.int64]]], max_lag: int
+    series: list[tuple[NDArray[np.float64], NDArray[np.int64]]], lags: list[int]
 ) -> tuple[list[float | None], float]:
     """Sample autocorrelation using only pairs exactly `lag` sequence numbers apart, so gaps never bias it."""
-    numerator = np.zeros(max_lag + 1)
-    pairs = np.zeros(max_lag + 1)
+    numerator = np.zeros(len(lags))
+    pairs = np.zeros(len(lags))
     energy, count = 0.0, 0
     for values, seq in series:
         centered = values - np.mean(values)
         energy += float(centered @ centered)
         count += len(centered)
-        for lag in range(1, max_lag + 1):
+        for position, lag in enumerate(lags):
             index = np.searchsorted(seq, seq + lag)
             safe = np.minimum(index, len(seq) - 1)
             found = (index < len(seq)) & (seq[safe] == seq + lag)
-            numerator[lag] += float(np.sum(centered[found] * centered[safe[found]]))
-            pairs[lag] += int(found.sum())
+            numerator[position] += float(np.sum(centered[found] * centered[safe[found]]))
+            pairs[position] += int(found.sum())
     variance = energy / count if count else 0.0
     rho = [
-        float(numerator[lag] / pairs[lag] / variance) if pairs[lag] >= 10 and variance > 0 else None
-        for lag in range(1, max_lag + 1)
+        float(numerator[position] / pairs[position] / variance)
+        if pairs[position] >= 10 and variance > 0
+        else None
+        for position in range(len(lags))
     ]
     return rho, 1.96 / math.sqrt(count) if count else math.nan
+
+
+def _high_passed(values: NDArray[np.float64], window: int) -> NDArray[np.float64]:
+    """Remove slow wander by subtracting a centred running mean of `window` samples (0 keeps the data)."""
+    if window < 2 or len(values) < 2:
+        return values
+    return values - ndimage.uniform_filter1d(values, size=min(window, len(values)), mode="nearest")
 
 
 def _run_label(run_id: str) -> str:
@@ -606,7 +667,7 @@ def _spectrogram_heatmap(
     )
 
 
-def _pooled_spectrum(runs: list[SpectrumRun], segment: int) -> AnalysisResult:
+def _pooled_spectrum(runs: list[SpectrumRun], segment: int, acf_highpass: int = 0) -> AnalysisResult:
     deltas = []
     regular = True
     for run_id, _values, time_ms, seq in runs:
@@ -667,8 +728,10 @@ def _pooled_spectrum(runs: list[SpectrumRun], segment: int) -> AnalysisResult:
         else None
     )
 
-    max_lag = min(ACF_LAGS, count // 4)
-    rho, limit = _autocorrelation([(values, seq) for _, values, _, seq, *_ in spectra], max_lag)
+    lags = [lag for lag in ACF_LAGS if lag <= min(ACF_MAX_LAG, count // 4)]
+    rho, limit = _autocorrelation(
+        [(_high_passed(values, acf_highpass), seq) for _, values, _, seq, *_ in spectra], lags
+    )
     lag_one = rho[0] if rho else None
     lag_two = rho[1] if len(rho) > 1 else None
 
@@ -743,31 +806,34 @@ def _pooled_spectrum(runs: list[SpectrumRun], segment: int) -> AnalysisResult:
             )
         )
     if any(value is not None for value in rho):
-        lags = [float(lag) for lag in range(1, max_lag + 1)]
+        known = [(float(lag), value) for lag, value in zip(lags, rho, strict=True) if value is not None]
+        plot_lags = [lag for lag, _ in known]
         plots.append(
             Plot(
                 title="Autocorrelation",
                 x_label="Lag (samples)",
-                y_label="Autocorrelation",
+                y_label="Autocorrelation"
+                + (f" (high-passed, {acf_highpass}-sample window)" if acf_highpass else ""),
+                x_scale="log",
                 series=[
                     Series(
                         label="Autocorrelation",
-                        x=lags,
-                        y=[value if value is not None else 0.0 for value in rho],
+                        x=plot_lags,
+                        y=[value for _, value in known],
                         style="stems",
                         color="#3ecf9f",
                     ),
                     Series(
                         label="95% white-noise limit",
-                        x=lags,
-                        y=[limit] * len(lags),
+                        x=plot_lags,
+                        y=[limit] * len(plot_lags),
                         dashed=True,
                         color="#e0a73a",
                     ),
                     Series(
                         label="Lower limit",
-                        x=lags,
-                        y=[-limit] * len(lags),
+                        x=plot_lags,
+                        y=[-limit] * len(plot_lags),
                         dashed=True,
                         color="#e0a73a",
                         legend=False,
@@ -804,7 +870,7 @@ def _pooled_spectrum(runs: list[SpectrumRun], segment: int) -> AnalysisResult:
                 columns=["Lag", "Autocorrelation", "95% limit", "Verdict"],
                 rows=[
                     [lag, value, limit, "correlated" if abs(value) > limit else "within noise"]
-                    for lag, value in enumerate(rho[:5], start=1)
+                    for lag, value in zip(lags, rho, strict=True)
                     if value is not None
                 ],
             )

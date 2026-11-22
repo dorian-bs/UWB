@@ -9,7 +9,7 @@ the noise before adding more models.
 | Area | Available |
 | --- | --- |
 | Firmware | Two STM32 DS-TWR roles (`TxDebug`/`RxDebug`); initiator publishes compact version-2 range telemetry with additive DW3000 diagnostics |
-| Bidirectional ranging | `ROLE` firmware command (needs reflashing both boards, hardware-untested), dashboard "Swap TX / RX", experiment toggles for in-run and per-run direction alternation, per-direction statistics; demo mode simulates it |
+| Bidirectional ranging | `ROLE` firmware command (needs reflashing both boards, hardware-untested), dashboard "Swap TX / RX", experiment toggles for in-run and per-run direction alternation, symmetric per-direction statistics table, optional per-direction histogram/spectrum; demo mode simulates it |
 | Transport | Direct USB, dual USB, or the ESP32 single-client UART/TCP bridge |
 | Host | Demo and replay without boards; live acquisition, health counters, revisioned distance/3D-position priors |
 | Recording | NDJSON sessions with manifests, prior changes, and radio snapshots/events |

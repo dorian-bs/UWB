@@ -17,6 +17,8 @@ def launch(monkeypatch):
     calls = []
     monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
 
+    monkeypatch.setattr(os, "_exit", lambda code: None)
+
     def run(*arguments):
         monkeypatch.setattr(sys, "argv", ["uwb-lab", *arguments])
         main()

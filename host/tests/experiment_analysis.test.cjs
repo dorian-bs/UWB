@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const { experimentPayload, experimentLocked } = require("../uwb_lab/static/experiments.js");
 const {
-  resultMatches, chartBounds, validateAnalysisPreferences, formatAnalysisValue, analysisCardSummary,
+  resultMatches, chartBounds, validateAnalysisPreferences, directionComparison, formatAnalysisValue, analysisCardSummary,
   analysisSourceSummary, analysisLegendLabels, comparisonMetricRows, overlaySeries, colorWithAlpha,
   comparisonDeltaClass, comparisonMetricTiles, comparisonLegendLabels,
   plotBounds, logTicks, niceTicks, heatColor, drawAnalysisChart, spectrumComparison, formatMetric, spectrogramComparison, acfComparison,
@@ -582,4 +582,23 @@ test("tone wander without a tone reads no tone instead of a dash", () => {
   assert.equal(formatMetric({key: "tone_wander_hz", value: null, unit: "Hz"}), "no tone");
   assert.equal(formatMetric({key: "tone_wander_hz", value: 1.5, unit: "Hz"}), "1.500");
   assert.equal(formatMetric({key: "peak_hz", value: null, unit: "Hz"}), "--");
+});
+
+test("direction split preference defaults off and the comparison needs both directions", () => {
+  assert.equal(validateAnalysisPreferences({methods:["statistics"]}).split_directions, false);
+  assert.throws(() => validateAnalysisPreferences({methods:["statistics"], split_directions: "yes"}));
+  const made = [];
+  const node = (tag, text) => { const item = {tag, text, children: [], append(...kids) { this.children.push(...kids); }, style: {}}; made.push(item); return item; };
+  assert.equal(directionComparison([{key: "forward_count", value: 5}], node), null);
+  const metrics = ["forward", "reverse"].flatMap((name, i) =>
+    ["count", "bias_m", "std_m", "rmse_m", "p95_abs_m"].map((key) => ({key: `${name}_${key}`, value: i + 1})));
+  assert.ok(directionComparison(metrics, node));
+  assert.ok(made.some((item) => item.text === "Forward") && made.some((item) => item.text === "Reverse"));
+});
+
+test("autocorrelation high-pass window is validated", () => {
+  assert.equal(validateAnalysisPreferences({methods:["statistics"]}).acf_highpass, 0);
+  assert.equal(validateAnalysisPreferences({methods:["statistics"], acf_highpass: 40}).acf_highpass, 40);
+  assert.throws(() => validateAnalysisPreferences({methods:["statistics"], acf_highpass: -1}));
+  assert.throws(() => validateAnalysisPreferences({methods:["statistics"], acf_highpass: 1.5}));
 });

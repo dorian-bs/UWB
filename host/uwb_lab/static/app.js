@@ -555,6 +555,7 @@ function startDashboard() {
 
   let spectrogramSettings = validateSpectrogramSettings(SPECTROGRAM_DEFAULTS);
   let spectrogramDrawnAt = 0;
+  let spectrogramTimer = 0;
   let spectrogramHover = null;
   try {
     const stored = localStorage.getItem(SPECTROGRAM_STORAGE_KEY);
@@ -598,7 +599,13 @@ function startDashboard() {
     byId("spectrogram-block").hidden = !settings.enabled;
     if (!settings.enabled) return;
     const now = performance.now();
-    if (!force && now - spectrogramDrawnAt < 250) return;
+    if (!force && now - spectrogramDrawnAt < 250) {
+      // Skipped by the throttle: draw once more when it expires so the last samples are never left out.
+      if (!spectrogramTimer) {
+        spectrogramTimer = setTimeout(() => { spectrogramTimer = 0; drawSpectrogramPanel(); }, 250 - (now - spectrogramDrawnAt) + 5);
+      }
+      return;
+    }
     spectrogramDrawnAt = now;
     const canvas = byId("spectrogram-chart");
     canvas.style.setProperty("--plot-height", `${settings.height}px`);

@@ -163,9 +163,6 @@ class SerialBoard:
         future = self.pending.get(reply.id)
         if future is None or future.done():
             return True
-        if reply.role != self.role:
-            future.set_exception(ControlError(f"Expected {self.role} board, received {reply.role}"))
-            return True
         self.snapshot = BoardState.model_validate(message).model_dump()
         if reply.ok:
             future.set_result(dict(self.snapshot))
@@ -366,6 +363,11 @@ class RadioControl:
             if not board.connected:
                 raise ControlError(f"{role}: USB board disconnected")
             states[role] = await board.command("GET")
+        if states["tx"]["role"] == "rx" and states["rx"]["role"] == "tx":
+            # The ports were given in the wrong order: follow what the firmware reports.
+            self._relabel()
+            states = {"tx": states["rx"], "rx": states["tx"]}
+        for role in states:
             if states[role]["role"] != role:
                 raise ControlError(f"Expected {role} board, received {states[role]['role']}")
         if states["tx"]["board"] == states["rx"]["board"]:
@@ -374,6 +376,12 @@ class RadioControl:
         reverse_role = "rx" if forward_role == "tx" else "tx"
         self.board_ids = {"forward": states[forward_role]["board"], "reverse": states[reverse_role]["board"]}
         return states
+
+    def _relabel(self) -> None:
+        tx, rx = self.boards["rx"], self.boards["tx"]
+        tx.role, rx.role = "tx", "rx"  # type: ignore[attr-defined]
+        self.boards = {"tx": tx, "rx": rx}
+        self.forward_initiator = tx
 
     async def refresh(self) -> None:
         async with self.lock:

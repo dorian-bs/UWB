@@ -1,7 +1,7 @@
-const ANALYSIS_FITS = ["auto", "gaussian", "gmm", "lognormal", "student_t", "laplace", "skew_normal"];
+const ANALYSIS_FITS = ["auto", "gaussian", "gmm", "gmm_auto", "lognormal", "student_t", "laplace", "skew_normal"];
 const ANALYSIS_DEFAULTS = {
   field: "corrected_m", methods: ["statistics", "distribution", "psd"],
-  fit: "gaussian", histogram_bins: 30, components: 2, seed: 0, compare_show_fits: false,
+  fit: "gaussian", histogram_bins: 30, components: 2, seed: 0, compare_show_fits: false, split_directions: false, acf_highpass: 0,
 };
 
 function validateAnalysisPreferences(value, methodIds = ANALYSIS_DEFAULTS.methods) {
@@ -25,6 +25,10 @@ function validateAnalysisPreferences(value, methodIds = ANALYSIS_DEFAULTS.method
     }
   }
   if (typeof result.compare_show_fits !== "boolean") throw new Error("Invalid comparison fit visibility");
+  if (typeof result.split_directions !== "boolean") throw new Error("Invalid direction split");
+  if (!Number.isInteger(result.acf_highpass) || result.acf_highpass < 0 || result.acf_highpass > 2000) {
+    throw new Error("Invalid autocorrelation high-pass window");
+  }
   result.methods = [...new Set(result.methods.filter((method) => method !== "acf"))];
   return result;
 }
@@ -88,7 +92,7 @@ function analysisCardSummary(method, metrics) {
 const SPECTRUM_PLOT_NOTES = {
   "Power spectral density": "Noise power per Hz on log-log axes. The bold line is the pooled estimate with its 95% confidence band, thin grey lines are individual runs, and the dashed line is the median noise floor. White noise is flat; a tone is a peak.",
   "Spectrogram": "Spectrum over recorded time, runs laid end to end with dashed run boundaries. A wandering tone draws a moving ridge; white noise stays uniform.",
-  "Autocorrelation": "Correlation between samples a few steps apart. White noise stays inside the dashed 95% limits.",
+  "Autocorrelation": "Correlation between samples a given number of steps apart (log axis). White noise stays inside the dashed 95% limits; a slow oscillation stays positive at short lags and only turns negative after half its period.",
 };
 
 function analysisExplanation(node, summary, plots) {
@@ -103,6 +107,49 @@ function analysisExplanation(node, summary, plots) {
   }
   details.append(list);
   return details;
+}
+
+const DIRECTION_ROWS = [
+  ["count", "Samples", "", false], ["bias_m", "Bias", "m", true], ["std_m", "Std dev", "m", false],
+  ["rmse_m", "RMSE", "m", false], ["p95_abs_m", "P95 error", "m", false],
+];
+const DIRECTION_METRIC_KEY = /^(forward|reverse)_|^direction_offset_|^bidirectional_bias_m$/;
+
+// Both directions side by side with the same weight; the middle column names the quantity.
+function directionComparison(metrics, node) {
+  const value = (key) => metrics.find((metric) => metric.key === key)?.value;
+  if (value("forward_count") == null || value("reverse_count") == null) return null;
+  const panel = node("div", null, "direction-compare");
+  const heading = (text, side) => node("span", text, `direction-head direction-head--${side}`);
+  panel.append(heading("Forward", "forward"), node("span", "", "direction-axis"), heading("Reverse", "reverse"));
+  for (const [suffix, label, unit, signed] of DIRECTION_ROWS) {
+    const left = value(`forward_${suffix}`), right = value(`reverse_${suffix}`);
+    const scale = Math.max(Math.abs(left), Math.abs(right)) || 1;
+    for (const [side, amount] of [["forward", left], ["reverse", right]]) {
+      const cell = node("span", null, `direction-cell direction-cell--${side}`);
+      const bar = node("i", null, "direction-bar");
+      bar.style.width = `${Math.round(100 * Math.abs(amount) / scale)}%`;
+      cell.append(node("b", formatAnalysisValue(amount, unit, signed)), bar);
+      if (side === "forward") panel.append(cell, node("span", label + (unit ? ` (${unit})` : ""), "direction-label"));
+      else panel.append(cell);
+    }
+  }
+  const offset = value("direction_offset_m"), z = value("direction_offset_z"), combined = value("bidirectional_bias_m");
+  const strip = node("div", null, "direction-summary");
+  const chip = (title, text, tip) => {
+    const item = node("div", null, "direction-chip");
+    item.title = tip;
+    item.append(node("small", title), node("strong", text));
+    return item;
+  };
+  strip.append(
+    chip("Forward - reverse bias", `${formatAnalysisValue(offset, "m", true)} m`, "Systematic difference between the two directions"),
+    chip("Offset / std. error", formatAnalysisValue(z, "", true), "Size of the offset in standard errors; samples are assumed independent, so treat as optimistic"),
+    chip("Combined bias", `${formatAnalysisValue(combined, "m", true)} m`, "Mean of both directional biases; cancels antenna-delay asymmetry"),
+  );
+  const wrapper = node("div", null, "direction-wrap");
+  wrapper.append(panel, strip);
+  return wrapper;
 }
 
 function analysisSourceSummary(output, field) {
@@ -211,9 +258,9 @@ function histogramMean(bars) {
 }
 
 // With `centered`, each batch is shifted so its histogram mean sits at 0, which removes the bias from the comparison.
-function overlaySeries(left, right, leftLabel, rightLabel, includeFits = false, centered = false) {
-  const leftPalette = ["#176b87", "#087f5b", "#966000", "#7851a9"];
-  const rightPalette = ["#b63036", "#6d3ca4", "#b35c10", "#536878"];
+function overlaySeries(left, right, leftLabel, rightLabel, includeFits = false, centered = false, colors = null) {
+  const leftPalette = colors ? [colors[0], colors[0]] : ["#176b87", "#087f5b", "#966000", "#7851a9"];
+  const rightPalette = colors ? [colors[1], colors[1]] : ["#b63036", "#6d3ca4", "#b35c10", "#536878"];
   const leftBars = left.find((curve) => curve.label === "Empirical density");
   const rightBars = right.find((curve) => curve.label === "Empirical density");
   if (!leftBars || !rightBars) return [];
@@ -367,8 +414,13 @@ function acfComparison(left, right, labels = ["A", "B"]) {
   };
   const a = take(left), b = take(right);
   if (!a || !b) return null;
-  const count = Math.min(a.lags.length, b.lags.length);
-  const lags = a.lags.slice(0, count), sides = [a, b];
+  // Lag grids can differ when a side is missing the longest lags, so compare only the shared lags.
+  const shared = a.lags.filter((lag) => b.lags.includes(lag));
+  if (!shared.length) return null;
+  const align = (side) => ({...side, values: shared.map((lag) => side.values[side.lags.indexOf(lag)])});
+  const count = shared.length;
+  const lags = shared, sides = [align(a), align(b)];
+  a.values = sides[0].values; b.values = sides[1].values;
   const series = [];
   sides.forEach((side, index) => {
     const color = COMPARE_COLORS[index], name = labels[index];
@@ -379,7 +431,7 @@ function acfComparison(left, right, labels = ["A", "B"]) {
       series.push({label: `${name}: lower limit`, x: lags, y: lags.map(() => -side.limit), color, alpha: 0.7, dashed: true, legend: false});
     }
   });
-  const plot = {title: "Autocorrelation", x_label: "Lag (samples)", y_label: "Autocorrelation", series, annotations: []};
+  const plot = {title: "Autocorrelation", x_label: "Lag (samples)", y_label: "Autocorrelation", x_scale: "log", series, annotations: []};
   const sigma = a.limit > 0 && b.limit > 0 ? Math.sqrt((a.limit / 1.96) ** 2 + (b.limit / 1.96) ** 2) : null;
   const difference = lags.map((lag, index) => b.values[index] - a.values[index]);
   const differing = sigma === null ? [] : difference.map((value, index) => index).filter((index) => Math.abs(difference[index]) > 1.96 * sigma);
@@ -391,7 +443,7 @@ function acfComparison(left, right, labels = ["A", "B"]) {
     `${labels[0]} has ${outside(a)} and ${labels[1]} ${outside(b)} of ${count} lags outside the white-noise limit. ` +
     (sigma === null ? "" : `${differing.length} of ${count} lags differ beyond the 95% noise band; `) +
     `largest gap ${sign(difference[worst])} at lag ${lags[worst]}.`;
-  const rows = lags.slice(0, 5).map((lag, index) => [
+  const rows = lags.map((lag, index) => [
     lag, a.values[index], b.values[index], difference[index],
     sigma === null ? null : (Math.abs(difference[index]) > 1.96 * sigma ? "yes" : "no"),
   ]);
@@ -726,6 +778,14 @@ function startAnalysisPanel({request, showError}) {
   let mode = "cumulative", plots = [], timer = null, hasResults = false;
   let cards = new Map();
   const compareOpen = new Map();
+  // Tables that list every lag are long, so they start rolled up and remember when the user opens them.
+  function tableFold(title, value, key) {
+    const fold = node("details", null, "analysis-method-details");
+    fold.open = compareOpen.get(key) === true;
+    fold.addEventListener("toggle", () => { compareOpen.set(key, fold.open); });
+    fold.append(node("summary", title), table(value.columns, value.rows));
+    return fold;
+  }
   const plotOpen = new Map();
   let compareCenterDistributions = false;
   const node = (tag, text, className) => {
@@ -812,20 +872,24 @@ function startAnalysisPanel({request, showError}) {
       table(["Run", "State", "Eligible n", "Excluded n", "Yield (%)", "Bias (m)", "Sample std. (m)", "RMSE (m)"], runRows(secondaryBatch))
     );
   }
-  function renderComparison(primaryBatch, primaryOutput, secondaryBatch, secondaryOutput) {
-    const primaryLabel = batchLabel(primaryBatch), secondaryLabel = batchLabel(secondaryBatch);
-    const left = analysisSourceSummary(primaryOutput, preferences.field);
-    const right = analysisSourceSummary(secondaryOutput, preferences.field);
-    byId("analysis-source").textContent =
-      `${primaryLabel}: ${primaryOutput.included_count} samples vs ${secondaryLabel}: ${secondaryOutput.included_count} samples`;
-    byId("analysis-provenance").textContent = `${left.details}\n\n${right.details}`;
-    byId("analysis-details").hidden = false;
+  // `directions` overlays the forward and reverse halves of one batch instead of two batches.
+  function renderComparison(primaryBatch, primaryOutput, secondaryBatch, secondaryOutput, directions = null) {
+    const primaryLabel = directions ? "Forward" : batchLabel(primaryBatch);
+    const secondaryLabel = directions ? "Reverse" : batchLabel(secondaryBatch);
+    if (!directions) {
+      const left = analysisSourceSummary(primaryOutput, preferences.field);
+      const right = analysisSourceSummary(secondaryOutput, preferences.field);
+      byId("analysis-source").textContent =
+        `${primaryLabel}: ${primaryOutput.included_count} samples vs ${secondaryLabel}: ${secondaryOutput.included_count} samples`;
+      byId("analysis-provenance").textContent = `${left.details}\n\n${right.details}`;
+      byId("analysis-details").hidden = false;
+    }
     const cardsNode = byId("analysis-cards");
-    const nextPlots = [];
-    const cardsList = [];
+    const nextPlots = directions ? [...directions.plots] : [];
+    const cardsList = directions ? [...directions.cards] : [];
     const residualLeft = primaryOutput.results.find((item) => item.method === "statistics")?.result;
     const residualRight = secondaryOutput.results.find((item) => item.method === "statistics")?.result;
-    if (residualLeft?.status === "ok" && residualRight?.status === "ok") {
+    if (!directions && residualLeft?.status === "ok" && residualRight?.status === "ok") {
       const card = node("article", null, "analysis-card");
       const header = node("header", null, "analysis-card-header");
       const title = node("div", null, "analysis-card-title");
@@ -878,7 +942,7 @@ function startAnalysisPanel({request, showError}) {
       const canvas = node("canvas");
       const buildSeries = () => overlaySeries(
         distLeft.plots[0].series, distRight.plots[0].series, primaryLabel, secondaryLabel,
-        preferences.compare_show_fits, compareCenterDistributions
+        preferences.compare_show_fits, compareCenterDistributions, directions ? COMPARE_COLORS : null
       );
       const plot = {
         x_label: distLeft.plots[0].x_label,
@@ -964,7 +1028,7 @@ function startAnalysisPanel({request, showError}) {
       if (acf) {
         const canvas = node("canvas", null, "plot-tall");
         canvas.setAttribute("aria-label", `${acf.plot.title}: ${acf.plot.x_label}; ${acf.plot.y_label}`);
-        const content = [node("p", acf.summary, "plot-note"), canvas, table(acf.table.columns, acf.table.rows)];
+        const content = [node("p", acf.summary, "plot-note"), canvas, tableFold("Lag-by-lag table", acf.table, "compare:acf-table")];
         if (acf.limit !== null) {
           content.push(node("p", `Dashed lines are each batch's own 95% white-noise limit. A and B differ at a lag only if they are more than ${acf.limit.toFixed(3)} apart.`, "plot-note"));
         }
@@ -1018,6 +1082,14 @@ function startAnalysisPanel({request, showError}) {
       ? "Updating..." : "Awaiting analysis";
   }
   function render(output) {
+    if (output.results.some((item) => item.direction)) {
+      // Pooled cards (residuals) first, then forward and reverse overlaid on shared plots.
+      render({...output, results: output.results.filter((item) => !item.direction)});
+      const only = (name) => ({...output, results: output.results.filter((item) => item.direction === name)});
+      renderComparison(null, only("forward"), null, only("reverse"),
+        {cards: [...byId("analysis-cards").children], plots});
+      return;
+    }
     const nextPlots = [], nextCards = [], nextEntries = new Map();
     const source = analysisSourceSummary(output, preferences.field);
     byId("analysis-source").textContent = source.text;
@@ -1025,23 +1097,26 @@ function startAnalysisPanel({request, showError}) {
     byId("analysis-details").hidden = false;
     const container = byId("analysis-cards");
     for (const item of output.results) {
-      const result = item.result, previous = cards.get(item.method);
+      const result = item.result, entryKey = item.direction ? `${item.method}:${item.direction}` : item.method;
+      const previous = cards.get(entryKey);
       if (result.status !== "ok" && previous?.successful) {
         previous.notice.hidden = false;
         previous.notice.textContent = `${result.reason}. Showing previous result.`;
         previous.notice.title = previous.source;
         nextCards.push(previous.card);
         nextPlots.push(...previous.plots);
-        nextEntries.set(item.method, previous);
+        nextEntries.set(entryKey, previous);
         continue;
       }
       const card = node("article", null, "analysis-card");
       card.dataset.method = item.method;
+      if (item.direction) card.dataset.direction = item.direction;
       const summary = analysisCardSummary(item.method, result.metrics);
       const header = node("header", null, "analysis-card-header");
       const titles = {statistics: "Residuals", distribution: "Distribution fit", psd: "Noise spectrum (all runs)"};
       const title = node("div", null, "analysis-card-title");
-      title.append(node("h3", `${titles[item.method] || item.label}${item.run_id ? ` - ${item.run_id}` : ""}`));
+      const directionName = item.direction ? item.direction[0].toUpperCase() + item.direction.slice(1) : "";
+      title.append(node("h3", `${titles[item.method] || item.label}${directionName ? ` - ${directionName}` : ""}${item.run_id ? ` - ${item.run_id}` : ""}`));
       // Methodology notes live behind an info button instead of an extra disclosure.
       const methodNotes = result.warnings.filter((warning) =>
         item.method === "psd" || warning.startsWith("Components are exploratory"));
@@ -1060,7 +1135,9 @@ function startAnalysisPanel({request, showError}) {
       card.append(notice);
       const cardPlots = [];
       const metrics = node("dl", null, "analysis-metrics");
-      for (const metric of summary.metrics) {
+      const shownMetrics = item.method === "statistics"
+        ? summary.metrics.filter((metric) => !DIRECTION_METRIC_KEY.test(metric.key)) : summary.metrics;
+      for (const metric of shownMetrics) {
         const primary = item.method === "statistics" && metric.key === "bias_m";
         const cell = node("div", null, `metric-tile${primary ? " metric-tile--primary" : ""}`);
         cell.dataset.key = metric.key;
@@ -1072,7 +1149,9 @@ function startAnalysisPanel({request, showError}) {
         cell.append(label, value);
         metrics.append(cell);
       }
-      if (summary.metrics.length) card.append(metrics);
+      if (shownMetrics.length) card.append(metrics);
+      const directions = item.method === "statistics" ? directionComparison(result.metrics, node) : null;
+      if (directions) card.append(directions);
       const comparisons = [], afterPlots = [];
       for (const value of result.tables) {
         if (value.title === "Compare models") comparisons.push(value);
@@ -1109,7 +1188,8 @@ function startAnalysisPanel({request, showError}) {
         cardPlots.push({canvas, plot});
       }
       for (const value of afterPlots) {
-        card.append(node("p", value.title, "plot-title"), table(value.columns, value.rows));
+        if (value.title === "Whiteness check") card.append(tableFold(value.title, value, `table:${value.title}`));
+        else card.append(node("p", value.title, "plot-title"), table(value.columns, value.rows));
       }
       if (item.method === "psd") card.append(analysisExplanation(node, summary, result.plots));
       result.warnings.filter((warning) => !methodNotes.includes(warning))
@@ -1123,7 +1203,7 @@ function startAnalysisPanel({request, showError}) {
       }
       nextCards.push(card);
       nextPlots.push(...cardPlots);
-      nextEntries.set(item.method, {
+      nextEntries.set(entryKey, {
         card, notice, plots: cardPlots, successful: result.status === "ok",
         source: `${output.provenance.batch_id}, ${(output.provenance.runs || []).map((run) => run.run_id).join(", ") || "selected runs"}, ` +
           `${preferences.field}, ${output.included_count} eligible samples`,
@@ -1137,10 +1217,11 @@ function startAnalysisPanel({request, showError}) {
     plots.forEach(({canvas, plot}) => drawAnalysisChart(canvas, plot));
   }
   function loadControls() {
-    for (const key of ["field", "fit", "histogram_bins", "components", "seed"]) {
+    for (const key of ["field", "fit", "histogram_bins", "components", "seed", "acf_highpass"]) {
       byId("analysis-settings").querySelector(`[name="${key}"]`).value = preferences[key];
     }
     byId("analysis-settings").querySelector('[name="compare_show_fits"]').checked = preferences.compare_show_fits;
+    byId("analysis-settings").querySelector('[name="split_directions"]').checked = preferences.split_directions;
     byId("analysis-methods").replaceChildren();
     for (const [id, definition] of Object.entries(catalogue)) {
       const label = node("label", null, "check"), input = node("input");
@@ -1154,8 +1235,9 @@ function startAnalysisPanel({request, showError}) {
         field: byId("analysis-settings").querySelector('[name="field"]').value,
         fit: byId("analysis-settings").querySelector('[name="fit"]').value,
         compare_show_fits: byId("analysis-settings").querySelector('[name="compare_show_fits"]').checked,
+        split_directions: byId("analysis-settings").querySelector('[name="split_directions"]').checked,
       };
-      for (const key of ["histogram_bins", "components", "seed"]) {
+      for (const key of ["histogram_bins", "components", "seed", "acf_highpass"]) {
         const raw = byId("analysis-settings").querySelector(`[name="${key}"]`).value;
         if (raw === "") throw new Error(`Enter ${key.replaceAll("_", " ")}`);
         candidate[key] = Number(raw);
@@ -1327,7 +1409,7 @@ function startAnalysisPanel({request, showError}) {
 }
 
 if (typeof module !== "undefined") module.exports = {
-  validateAnalysisPreferences, resultMatches, chartBounds, formatAnalysisValue, analysisCardSummary,
+  validateAnalysisPreferences, directionComparison, resultMatches, chartBounds, formatAnalysisValue, analysisCardSummary,
   formatMetric, plotBounds, logTicks, niceTicks, heatColor, drawAnalysisChart, analysisSourceSummary, analysisLegendLabels, comparisonMetricRows, comparisonMetricTiles,
   overlaySeries, spectrumComparison, spectrogramComparison, acfComparison, colorWithAlpha, comparisonDeltaClass, comparisonLegendLabels,
 };

@@ -214,6 +214,7 @@ class AnalysisService:
                     digest.update(line)
                     collect(run_id, json.loads(line))
         grouped: dict[str, list[AnalysisSample]] = {}
+        group_direction: dict[str, str | None] = {}
         segment: dict[str, tuple[int, int | None]] = {}
         for run_id, sample in spectrum_samples:
             # A direction swap changes the initiator, whose clock and counter are unrelated to the other's.
@@ -223,6 +224,7 @@ class AnalysisService:
             segment[run_id] = (index, sample.board)
             key = run_id if index == 0 else f"{run_id}~{index}"
             grouped.setdefault(key, []).append(sample)
+            group_direction[key] = sample.direction
 
         def arrays(samples: list[AnalysisSample]):
             return (
@@ -235,15 +237,30 @@ class AnalysisService:
             )
 
         values, _, _ = arrays([sample for _, sample in collected])
+        by_direction: dict[str, list[AnalysisSample]] = {}
+        for _, sample in collected:
+            if sample.direction:
+                by_direction.setdefault(sample.direction, []).append(sample)
+        directions = [name for name in ("forward", "reverse") if len(by_direction.get(name, [])) > 1]
+        split = request.split_directions and len(directions) == 2
         results = []
+
+        def emit(method: str, result, direction: str | None = None) -> None:
+            label = METHODS[method]["label"]
+            results.append(
+                {
+                    "method": method,
+                    "label": f"{label} ({direction})" if direction else label,
+                    "direction": direction,
+                    "run_id": None,
+                    "result": result.model_dump(mode="json"),
+                }
+            )
+
         for method in dict.fromkeys(request.methods):
             if method == "statistics":
                 result = describe(values)
                 yield_pct = sample_yield_pct(snapshot["batch"], snapshot["runs"])
-                by_direction: dict[str, list[AnalysisSample]] = {}
-                for _, sample in collected:
-                    if sample.direction:
-                        by_direction.setdefault(sample.direction, []).append(sample)
                 result.metrics.extend(
                     direction_metrics({name: arrays(items)[0] for name, items in by_direction.items()})
                 )
@@ -251,22 +268,25 @@ class AnalysisService:
                     result.metrics.append(
                         Metric(key="sample_yield_pct", label="Sample yield", value=yield_pct, unit="%")
                     )
+                emit(method, result)
             elif method == "distribution":
-                result = distribution_fit(
-                    values, request.histogram_bins, request.fit, request.components, request.seed
-                )
+                for name in directions if split else [None]:
+                    subset = arrays(by_direction[name])[0] if name else values
+                    emit(
+                        method,
+                        distribution_fit(
+                            subset, request.histogram_bins, request.fit, request.components, request.seed
+                        ),
+                        name,
+                    )
             else:
-                result = pooled_power_spectrum(
-                    [(run_id, *arrays(samples)) for run_id, samples in grouped.items()]
-                )
-            results.append(
-                {
-                    "method": method,
-                    "label": METHODS[method]["label"],
-                    "run_id": None,
-                    "result": result.model_dump(mode="json"),
-                }
-            )
+                for name in directions if split else [None]:
+                    runs = [
+                        (run_id, *arrays(samples))
+                        for run_id, samples in grouped.items()
+                        if name is None or group_direction[run_id] == name
+                    ]
+                    emit(method, pooled_power_spectrum(runs, request.acf_highpass), name)
         return {
             "included_count": len(collected),
             "excluded": excluded,

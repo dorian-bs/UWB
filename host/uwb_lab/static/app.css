@@ -371,3 +371,24 @@ form button:hover { background: #0a9a70; }
 .plot-heading h2 { margin: 0; }
 .plot-block { margin-top: 14px; }
 #spectrogram-chart { margin-top: 0; }
+
+/* Bidirectional comparison: both directions get identical weight. */
+.direction-wrap { display: grid; gap: 10px; margin: 4px 0 10px; }
+.direction-compare { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 6px 10px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); color: var(--ink); }
+.direction-head { padding: 4px 0; border-radius: 999px; text-align: center; font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: #10201c; }
+.direction-head--forward { background: #4fb3d1; }
+.direction-head--reverse { background: #ff8a5c; }
+.direction-label { min-width: 84px; text-align: center; font-size: 11px; color: var(--muted); }
+.direction-cell { display: grid; gap: 3px; }
+.direction-cell b { font-size: 16px; font-variant-numeric: tabular-nums; }
+.direction-cell--forward { justify-items: end; }
+.direction-cell--reverse { justify-items: start; }
+.direction-bar { display: block; height: 4px; border-radius: 2px; min-width: 2px; }
+.direction-cell--forward .direction-bar { background: #4fb3d1; }
+.direction-cell--reverse .direction-bar { background: #ff8a5c; }
+.direction-summary { display: flex; flex-wrap: wrap; gap: 8px; }
+.direction-chip { display: grid; flex: 1 1 140px; gap: 3px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); text-align: center; }
+.direction-chip small { font-size: 11px; color: var(--muted); }
+.direction-chip strong { font-size: 15px; font-variant-numeric: tabular-nums; }
+.analysis-card[data-direction="forward"] { border-top: 3px solid #4fb3d1; }
+.analysis-card[data-direction="reverse"] { border-top: 3px solid #ff8a5c; }
