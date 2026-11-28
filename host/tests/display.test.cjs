@@ -386,6 +386,7 @@ test("dashboard wires hardware capture, server preview, apply and reset without 
     formatAnalysisValue: require("../uwb_lab/static/analysis.js").formatAnalysisValue,
     chartTheme: () => ({text: "", grid: "", zero: "", series: {}}),
     ...require("../uwb_lab/static/spectrogram.js"), drawSpectrogram: () => null, performance: {now: () => 0},
+    ...require("../uwb_lab/static/live_acf.js"), drawLiveAcf: () => null,
     fetch: async (path, options) => {
       if (options.method === "POST") posts.push([path, JSON.parse(options.body || "{}")]);
       if (path === "/api/calibration/start") status.calibration = {
@@ -514,5 +515,48 @@ test("spectrogram settings reject impossible windows", () => {
   assert.equal(spectrogram.validateSpectrogramSettings({}).signal, "residual_m");
   for (const changes of [{ segment: 8 }, { hop: 100, segment: 64 }, { history: 100, segment: 64 }, { min: 5, max: 5 }, { signal: "x" }, { maxHz: -1 }]) {
     assert.throws(() => spectrogram.validateSpectrogramSettings(changes), /Spectrogram/);
+  }
+});
+
+const liveAcf = require("../uwb_lab/static/live_acf.js");
+
+test("live autocorrelation shows the negative lobe of a slow oscillation, also with lost exchanges", () => {
+  const settings = liveAcf.validateAcfSettings({history: 2000, maxLag: 1000});
+  let state = 7;
+  const noise = () => { state = (state * 1664525 + 1013904223) % 4294967296; return state / 4294967296 - 0.5; };
+  const samples = Array.from({length: 2000}, (_, seq) => ({seq, residual_m: 0.02 * Math.sin(2 * Math.PI * seq / 600) + 0.01 * noise()}))
+    .filter((sample) => sample.seq % 9 !== 4);
+  const model = liveAcf.computeLiveAcf(samples, settings);
+  assert.ok(model.rho[0] > 0.5);
+  assert.ok(model.rho[model.lags.findIndex((lag) => lag >= 300)] < -0.3);
+  assert.ok(model.firstNegative > 100 && model.firstNegative < 300);
+  const filtered = liveAcf.computeLiveAcf(samples, liveAcf.validateAcfSettings({history: 2000, maxLag: 1000, highpass: 60}));
+  assert.ok(Math.abs(filtered.rho[0]) < 0.15);
+  assert.equal(liveAcf.computeLiveAcf(samples.slice(0, 20), settings), null);
+});
+
+test("live autocorrelation settings are validated", () => {
+  assert.equal(liveAcf.validateAcfSettings({}).enabled, false);
+  assert.throws(() => liveAcf.validateAcfSettings({signal: "nope"}));
+  assert.throws(() => liveAcf.validateAcfSettings({maxLag: 2}));
+  assert.throws(() => liveAcf.validateAcfSettings({highpass: 1.5}));
+});
+
+test("live autocorrelation ignores a step in the bias when the expected distance or direction changes", () => {
+  let state = 3;
+  const noise = () => { state = (state * 1664525 + 1013904223) % 4294967296; return state / 4294967296 - 0.5; };
+  const make = (extra) => Array.from({length: 600}, (_, seq) => {
+    const second = seq >= 300, expected = extra === "moved" ? (second ? 2 : 1) : 1;
+    const bias = second ? 0.05 : 0;
+    return {seq, corrected_m: expected + bias + 0.01 * noise(), expected_m: expected,
+      direction: extra === "swapped" ? (second ? "reverse" : "forward") : "forward"};
+  });
+  const settings = liveAcf.validateAcfSettings({signal: "corrected_m", history: 600, maxLag: 50});
+  const stepped = liveAcf.computeLiveAcf(make("same"), settings);
+  assert.ok(stepped.rho[0] > 0.5, "a step with no marker is real correlation");
+  for (const kind of ["moved", "swapped"]) {
+    const model = liveAcf.computeLiveAcf(make(kind), settings);
+    assert.equal(model.stretches, 2);
+    assert.ok(Math.abs(model.rho[0]) < 0.2);
   }
 });

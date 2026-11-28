@@ -80,6 +80,7 @@
           <button id="reset-display" type="button">Reset display</button>
           <label class="check"><input id="secondary-plot" type="checkbox">Show Plot 2</label>
           <label class="check"><input id="show-spectrogram" type="checkbox">Show spectrogram</label>
+          <label class="check"><input id="show-acf" type="checkbox">Show autocorrelation</label>
           <form id="recording-form" class="recording-form" aria-label="Recording">
             <input name="name" maxlength="80" value="experiment" aria-label="Session name" title="Session name">
             <button id="record-button" type="submit">REC</button>
@@ -222,6 +223,27 @@
         </section>
         <canvas id="spectrogram-chart" aria-label="Live spectrogram: frequency against time, colour is power"></canvas>
         <p class="plot-note">A longer window sharpens frequency resolution but reacts more slowly; a steady horizontal band is a periodic ranging error, a vertical stripe is a burst.</p>
+      </div>
+      <div id="acf-block" class="plot-block" hidden>
+        <div class="plot-heading">
+          <h2>Live autocorrelation</h2>
+          <span id="acf-summary" class="plot-note"></span>
+        </div>
+        <section class="plot-controls" aria-label="Autocorrelation settings">
+          <details class="axis-settings">
+            <summary>Autocorrelation parameters</summary>
+            <div class="plot-view-row spectrogram-row">
+              <label>Signal<select id="acf-signal"></select></label>
+              <label>History (samples)<input id="acf-history" type="number" min="64" max="2000" step="1"></label>
+              <label>Maximum lag (samples)<input id="acf-maxlag" type="number" min="5" max="2000" step="1"></label>
+              <label title="Subtract a running mean of this many samples to look past slow drift. 0 = off">High-pass window (samples, 0 = off)<input id="acf-highpass" type="number" min="0" max="1000" step="1"></label>
+              <label>Height (px)<input id="acf-height" type="number" min="160" max="600" step="10"></label>
+            </div>
+          </details>
+          <p id="acf-error" class="error" role="alert" hidden></p>
+        </section>
+        <canvas id="acf-chart" aria-label="Live autocorrelation: correlation against lag, dashed lines are the 95% white-noise limits"></canvas>
+        <p class="plot-note">White noise stays inside the dashed 95% limits. Positive at short lags and negative at long lags is a slow oscillation; the first negative lag is about a quarter of its period.</p>
       </div>
       <div class="plot-block">
         <div class="plot-heading">
@@ -454,6 +476,7 @@
   <script src="/experiments.js"></script>
   <script src="/analysis.js"></script>
   <script src="/spectrogram.js"></script>
+  <script src="/live_acf.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

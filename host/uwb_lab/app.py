@@ -520,6 +520,15 @@ async def spectrogram_javascript() -> FileResponse:
     )
 
 
+@app.get("/live_acf.js")
+async def live_acf_javascript() -> FileResponse:
+    return FileResponse(
+        PACKAGE_DIR / "static" / "live_acf.js",
+        media_type="text/javascript",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/api/status")
 async def status() -> dict[str, Any]:
     return runtime.status()

@@ -1,5 +1,6 @@
 archive/
 .venv/
+.vscode/
 __pycache__/
 *.pyc
 *.pyo
@@ -10,6 +11,7 @@ __pycache__/
 data/sessions/
 docs/superpowers/
 cv.tex
+*.code-workspace
 
 # macOS
 .DS_Store

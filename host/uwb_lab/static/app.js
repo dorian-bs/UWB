@@ -622,6 +622,63 @@ function startDashboard() {
     canvas.addEventListener("mouseleave", () => { spectrogramHover = null; drawSpectrogramPanel(true); });
   }
 
+  let acfSettings = validateAcfSettings(ACF_LIVE_DEFAULTS);
+  let acfDrawnAt = 0;
+  let acfTimer = 0;
+  let acfHover = null;
+  try {
+    const stored = localStorage.getItem(ACF_LIVE_STORAGE_KEY);
+    if (stored !== null) acfSettings = validateAcfSettings(JSON.parse(stored));
+  } catch (error) {
+    showError("display-warning", `Autocorrelation settings could not be loaded: ${error.message}. Using defaults.`);
+  }
+  byId("acf-signal").innerHTML = SPECTROGRAM_SIGNALS.map(([key, label]) => `<option value="${key}">${label}</option>`).join("");
+  function syncAcfControls() {
+    byId("show-acf").checked = acfSettings.enabled;
+    byId("acf-signal").value = acfSettings.signal;
+    for (const [id, key] of [["history", "history"], ["maxlag", "maxLag"], ["highpass", "highpass"], ["height", "height"]]) {
+      byId(`acf-${id}`).value = acfSettings[key];
+    }
+  }
+  function updateAcfSettings() {
+    const number = (id) => byId(`acf-${id}`).value === "" ? NaN : Number(byId(`acf-${id}`).value);
+    const candidate = {
+      enabled: byId("show-acf").checked, signal: byId("acf-signal").value, history: number("history"),
+      maxLag: number("maxlag"), highpass: number("highpass"), height: number("height"),
+    };
+    try {
+      acfSettings = validateAcfSettings(candidate);
+      showError("acf-error", "");
+      try { localStorage.setItem(ACF_LIVE_STORAGE_KEY, JSON.stringify(acfSettings)); } catch {}
+      drawAcfPanel(true);
+    } catch (error) { showError("acf-error", error.message); }
+  }
+  // Same throttle as the spectrogram: at most four redraws a second, with a trailing redraw so the newest samples show.
+  function drawAcfPanel(force = false) {
+    const settings = acfSettings;
+    byId("acf-block").hidden = !settings.enabled;
+    if (!settings.enabled) return;
+    const now = performance.now();
+    if (!force && now - acfDrawnAt < 250) {
+      if (!acfTimer) acfTimer = setTimeout(() => { acfTimer = 0; drawAcfPanel(); }, 250 - (now - acfDrawnAt) + 5);
+      return;
+    }
+    acfDrawnAt = now;
+    const canvas = byId("acf-chart");
+    canvas.style.setProperty("--plot-height", `${settings.height}px`);
+    const result = drawLiveAcf(canvas, view.visible(settings.history), settings, chartTheme(), acfHover);
+    byId("acf-summary").textContent = result ? formatAcfSummary(result.model) : "";
+  }
+  {
+    const canvas = byId("acf-chart");
+    canvas.addEventListener("mousemove", (event) => {
+      const rect = canvas.getBoundingClientRect();
+      acfHover = {x: event.clientX - rect.left, y: event.clientY - rect.top};
+      drawAcfPanel(true);
+    });
+    canvas.addEventListener("mouseleave", () => { acfHover = null; drawAcfPanel(true); });
+  }
+
   function drawAll() {
     byId("distance-chart").style.setProperty("--plot-height", `${preferences.height}px`);
     byId("residual-chart").style.setProperty("--plot-height", `${preferences.secondPlot.height}px`);
@@ -636,6 +693,7 @@ function startDashboard() {
     drawChart(byId("distance-chart"), samples, preferences);
     if (preferences.secondary) drawChart(byId("residual-chart"), view.visible(preferences.secondPlot.count), preferences.secondPlot);
     drawSpectrogramPanel();
+    drawAcfPanel();
     byId("view-state").textContent = view.paused() ? "Paused view - acquisition continues" : "Live view";
     byId("view-state").classList.toggle("paused", view.paused());
     byId("pause-view").textContent = view.paused() ? "Resume view" : "Pause view";
@@ -830,6 +888,8 @@ function startDashboard() {
   }
   byId("show-spectrogram").addEventListener("change", updateSpectrogramSettings);
   byId("spectrogram-block").addEventListener("change", updateSpectrogramSettings);
+  byId("show-acf").addEventListener("change", updateAcfSettings);
+  byId("acf-block").addEventListener("change", updateAcfSettings);
   byId("pause-view").addEventListener("click", () => {
     if (view.paused()) view.resume(); else view.pause();
     drawAll();
@@ -841,6 +901,9 @@ function startDashboard() {
     spectrogramSettings = validateSpectrogramSettings(SPECTROGRAM_DEFAULTS);
     showError("spectrogram-error", ""); syncSpectrogramControls();
     try { localStorage.setItem(SPECTROGRAM_STORAGE_KEY, JSON.stringify(spectrogramSettings)); } catch {}
+    acfSettings = validateAcfSettings(ACF_LIVE_DEFAULTS);
+    showError("acf-error", ""); syncAcfControls();
+    try { localStorage.setItem(ACF_LIVE_STORAGE_KEY, JSON.stringify(acfSettings)); } catch {}
     drawAll();
   });
   byId("toggle-controls").addEventListener("click", () => {
@@ -1000,7 +1063,7 @@ function startDashboard() {
     drawAll();
     window.dispatchEvent(new Event("resize"));
   });
-  syncControls(); syncSpectrogramControls(); drawAll(); renderCalibration(); connect(); refreshStatus();
+  syncControls(); syncSpectrogramControls(); syncAcfControls(); drawAll(); renderCalibration(); connect(); refreshStatus();
   setInterval(refreshStatus, 1000);
 }
 

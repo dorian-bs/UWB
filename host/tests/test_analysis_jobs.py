@@ -413,3 +413,37 @@ def test_split_directions_gives_one_distribution_and_spectrum_per_direction(tmp_
     parameters = {row[0]: row[1] for row in outputs[True][0]["result"]["tables"][0]["rows"]}
     assert parameters["Mean (m)"] == pytest.approx(0.05, abs=0.01)
     assert {row[0]: row[1] for row in outputs[True][1]["result"]["tables"][0]["rows"]}["Mean (m)"] < 0
+
+
+def test_autocorrelation_ignores_a_bias_step_when_the_expected_distance_changes(tmp_path):
+    from uwb_lab.analysis import AnalysisRequest
+    from uwb_lab.analysis_jobs import AnalysisService
+
+    async def scenario(moved):
+        runner = archive(tmp_path / ("moved" if moved else "fixed"))
+        batch_id = runner.status()["batch_id"]
+        batch = runner.load_batch(batch_id)
+        rng = np.random.default_rng(5)
+        for run in batch["runs"]:
+            path = runner.batch_path(batch_id) / run["session"] / "telemetry.ndjson"
+            template = json.loads(path.read_text().splitlines()[0])
+            with path.open("w") as stream:
+                for index in range(600):
+                    second = index >= 300
+                    expected = 3.0 if second and moved else 2.0
+                    sample = {
+                        **template,
+                        "seq": index,
+                        "time_ms": index * 100,
+                        "expected_m": expected,
+                        "corrected_m": expected + (0.05 if second else 0.0) + float(rng.normal(0, 0.01)),
+                    }
+                    stream.write(json.dumps(sample) + "\n")
+        service = AnalysisService(runner)
+        job = service.submit(AnalysisRequest(batch_id=batch_id, methods=["psd"]))
+        await service.close()
+        metrics = service.get(job["job_id"])["output"]["results"][0]["result"]["metrics"]
+        return {metric["key"]: metric["value"] for metric in metrics}["acf_lag1"]
+
+    assert asyncio.run(scenario(False)) > 0.5
+    assert abs(asyncio.run(scenario(True))) < 0.2

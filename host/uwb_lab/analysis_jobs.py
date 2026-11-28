@@ -215,13 +215,16 @@ class AnalysisService:
                     collect(run_id, json.loads(line))
         grouped: dict[str, list[AnalysisSample]] = {}
         group_direction: dict[str, str | None] = {}
-        segment: dict[str, tuple[int, int | None]] = {}
+        segment: dict[str, tuple[int, tuple[int, float | None] | None]] = {}
         for run_id, sample in spectrum_samples:
             # A direction swap changes the initiator, whose clock and counter are unrelated to the other's.
-            index, board = segment.get(run_id, (0, None))
-            if board is not None and board != sample.board:
+            # A new expected distance (the setup moved) shifts the bias, so the residuals are not comparable
+            # across it: each stretch is centred and correlated on its own.
+            index, previous = segment.get(run_id, (0, None))
+            state = (sample.board, sample.expected_m)
+            if previous is not None and previous != state:
                 index += 1
-            segment[run_id] = (index, sample.board)
+            segment[run_id] = (index, state)
             key = run_id if index == 0 else f"{run_id}~{index}"
             grouped.setdefault(key, []).append(sample)
             group_direction[key] = sample.direction

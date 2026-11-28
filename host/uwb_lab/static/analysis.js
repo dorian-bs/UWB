@@ -1188,7 +1188,7 @@ function startAnalysisPanel({request, showError}) {
         cardPlots.push({canvas, plot});
       }
       for (const value of afterPlots) {
-        if (value.title === "Whiteness check") card.append(tableFold(value.title, value, `table:${value.title}`));
+        if (["Whiteness check", "Dominant tone per run"].includes(value.title)) card.append(tableFold(value.title, value, `table:${value.title}`));
         else card.append(node("p", value.title, "plot-title"), table(value.columns, value.rows));
       }
       if (item.method === "psd") card.append(analysisExplanation(node, summary, result.plots));
