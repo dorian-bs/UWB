@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const { experimentPayload, experimentLocked } = require("../uwb_lab/static/experiments.js");
+const { experimentPayload, experimentLocked, swapSpacing } = require("../uwb_lab/static/experiments.js");
 const {
   resultMatches, chartBounds, validateAnalysisPreferences, directionComparison, formatAnalysisValue, analysisCardSummary,
   analysisSourceSummary, analysisLegendLabels, comparisonMetricRows, overlaySeries, colorWithAlpha,
@@ -13,16 +13,24 @@ const {
 test("experiment inputs preserve duration, integer repetitions and interval", () => {
   assert.deepEqual(experimentPayload({
     name: "LOS", notes: "", duration_s: "10", run_count: "3", interval_s: "2",
-    start_delay_s: "3", manual_start: "on", bidirectional: "on", swap_every_s: "20",
+    start_delay_s: "3", manual_start: "on", swaps_per_run: "3",
   }), {
     name: "LOS", notes: "", duration_s: 10, run_count: 3, interval_s: 2, start_delay_s: 3, manual_start: true,
-    bidirectional: true, swap_every_s: 20, alternate_runs: false,
+    swaps_per_run: 3,
   });
-  for (const fields of [{duration_s: ""}, {run_count: "1.5"}, {interval_s: "-1"}, {start_delay_s: "-1"}, {swap_every_s: "2"}]) {
+  for (const fields of [{duration_s: ""}, {run_count: "1.5"}, {interval_s: "-1"}, {start_delay_s: "-1"}, {swaps_per_run: "-1"}, {swaps_per_run: "1.5"}]) {
     assert.throws(() => experimentPayload({name: "", duration_s: "10", run_count: "3", interval_s: "2", start_delay_s: "0", ...fields}));
   }
   assert.equal(experimentLocked({active: true, phase: "interval"}), true);
   assert.equal(experimentLocked({active: false}), false);
+});
+
+test("swap spacing needs an odd swap count and at least 5 s per segment", () => {
+  assert.deepEqual(swapSpacing(60, 5), {spacing: 10, perDirection: 30});
+  assert.ok(swapSpacing(60, 4).error);
+  assert.ok(swapSpacing(20, 7).error);
+  assert.ok(swapSpacing(0, 1).error);
+  assert.deepEqual(swapSpacing(60, 0), {off: true});
 });
 
 test("analysis results must match both selected job and resolved recipe", () => {

@@ -175,7 +175,7 @@ function formatSpectrogramSummary(model, image) {
   return parts.join(" · ");
 }
 
-function drawSpectrogram(canvas, samples, settings, theme, hover = null) {
+function drawSpectrogram(canvas, samples, settings, theme, hover = null, reuse = false) {
   const box = canvas.getBoundingClientRect(), scale = window.devicePixelRatio || 1;
   canvas.width = Math.max(1, Math.floor(box.width * scale)); canvas.height = Math.max(1, Math.floor(box.height * scale));
   const ctx = canvas.getContext("2d");
@@ -183,14 +183,16 @@ function drawSpectrogram(canvas, samples, settings, theme, hover = null) {
   const width = box.width, height = box.height;
   ctx.fillStyle = theme.panel; ctx.fillRect(0, 0, width, height);
   ctx.font = "11px ui-monospace, monospace";
-  const model = computeSpectrogram(samples, settings);
+  // A hover-only redraw reuses the last computed model so the bins cannot change under the cursor.
+  const cached = reuse && canvas._spectrogram && canvas._spectrogram.settings === settings ? canvas._spectrogram : null;
+  const model = cached ? cached.model : computeSpectrogram(samples, settings);
   if (!model) {
     ctx.fillStyle = theme.text; ctx.textAlign = "center";
     ctx.fillText(`Collecting data: needs ${settings.segment} samples of ${settings.signal}`, width / 2, height / 2);
     canvas._spectrogram = null;
     return null;
   }
-  const image = spectrogramImage(model, settings);
+  const image = cached ? cached.image : spectrogramImage(model, settings);
   const area = { left: 78, right: width - 84, top: 16, bottom: height - 46 };
   const span = image.max - image.min || 1;
   const t0 = model.times[0] - model.step, t1 = 0;
@@ -249,7 +251,7 @@ function drawSpectrogram(canvas, samples, settings, theme, hover = null) {
     const value = image.min + fraction * span;
     ctx.fillText(`${value >= 0 && settings.scale !== "absolute" ? "+" : ""}${value.toFixed(0)} dB`, barLeft + 16, area.bottom - fraction * barHeight + (fraction ? 4 : 0));
   }
-  canvas._spectrogram = { model, image, area, t0, t1, f0, f1 };
+  canvas._spectrogram = { settings, model, image, area, t0, t1, f0, f1 };
   if (hover && hover.x >= area.left && hover.x <= area.right && hover.y >= area.top && hover.y <= area.bottom) {
     const column = Math.max(0, Math.min(model.columns.length - 1, Math.floor((hover.x - area.left) / (area.right - area.left) * model.columns.length)));
     const frequency = f0 + (area.bottom - hover.y) / (area.bottom - area.top) * (f1 - f0);

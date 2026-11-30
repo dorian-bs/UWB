@@ -334,7 +334,7 @@ input:disabled { background: #1a2220; color: #7d8985; }
 input:not([type="checkbox"]), select { background: #121a17; border-width: 0 0 1px; border-radius: 0; border-color: #3d4b47; }
 input:not([type="checkbox"]):focus, select:focus { border-color: var(--blue); }
 input:not([type="checkbox"]):disabled { background: #161e1b; }
-button, .control-panel > summary + * .badge, .info { background: #26312e; }
+button, .info { background: #26312e; }
 button:hover, .info:hover, .info:focus-visible { background: #33423e; }
 button[aria-pressed="true"] { background: #4a3a10; border-color: #d99a1c; }
 form button:hover { background: #0a9a70; }

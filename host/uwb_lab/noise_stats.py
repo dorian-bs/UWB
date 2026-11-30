@@ -10,7 +10,7 @@ A "dataset" is a ``list[np.ndarray]``: one array of errors (metres) per run.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -454,8 +454,3 @@ def kruskal_runs(values_by_group: dict[str, Sequence[float]]) -> KruskalResult:
     h, p = stats.kruskal(*groups)
     n = sum(len(g) for g in groups)
     return KruskalResult(float(h), float(p), float(h * (n + 1) / (n**2 - 1)))
-
-
-def grouped_statistic(runs: Runs, fn: Callable[[np.ndarray], float]) -> np.ndarray:
-    """Apply ``fn`` to each run; convenience for building run-level vectors for the tests above."""
-    return np.array([fn(x) for x in runs])

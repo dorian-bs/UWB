@@ -594,7 +594,7 @@ function startDashboard() {
     } catch (error) { showError("spectrogram-error", error.message); }
   }
   // The spectra cost a few milliseconds each; redraw at most four times a second unless a setting changed.
-  function drawSpectrogramPanel(force = false) {
+  function drawSpectrogramPanel(force = false, reuse = false) {
     const settings = spectrogramSettings;
     byId("spectrogram-block").hidden = !settings.enabled;
     if (!settings.enabled) return;
@@ -606,10 +606,10 @@ function startDashboard() {
       }
       return;
     }
-    spectrogramDrawnAt = now;
+    if (!reuse) spectrogramDrawnAt = now;
     const canvas = byId("spectrogram-chart");
     canvas.style.setProperty("--plot-height", `${settings.height}px`);
-    const result = drawSpectrogram(canvas, view.visible(settings.history), settings, chartTheme(), spectrogramHover);
+    const result = drawSpectrogram(canvas, view.visible(settings.history), settings, chartTheme(), spectrogramHover, reuse);
     byId("spectrogram-summary").textContent = result ? formatSpectrogramSummary(result.model, result.image) : "";
   }
   {
@@ -617,9 +617,9 @@ function startDashboard() {
     canvas.addEventListener("mousemove", (event) => {
       const rect = canvas.getBoundingClientRect();
       spectrogramHover = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-      drawSpectrogramPanel(true);
+      drawSpectrogramPanel(true, true);
     });
-    canvas.addEventListener("mouseleave", () => { spectrogramHover = null; drawSpectrogramPanel(true); });
+    canvas.addEventListener("mouseleave", () => { spectrogramHover = null; drawSpectrogramPanel(true, true); });
   }
 
   let acfSettings = validateAcfSettings(ACF_LIVE_DEFAULTS);
@@ -654,7 +654,7 @@ function startDashboard() {
     } catch (error) { showError("acf-error", error.message); }
   }
   // Same throttle as the spectrogram: at most four redraws a second, with a trailing redraw so the newest samples show.
-  function drawAcfPanel(force = false) {
+  function drawAcfPanel(force = false, reuse = false) {
     const settings = acfSettings;
     byId("acf-block").hidden = !settings.enabled;
     if (!settings.enabled) return;
@@ -663,10 +663,10 @@ function startDashboard() {
       if (!acfTimer) acfTimer = setTimeout(() => { acfTimer = 0; drawAcfPanel(); }, 250 - (now - acfDrawnAt) + 5);
       return;
     }
-    acfDrawnAt = now;
+    if (!reuse) acfDrawnAt = now;
     const canvas = byId("acf-chart");
     canvas.style.setProperty("--plot-height", `${settings.height}px`);
-    const result = drawLiveAcf(canvas, view.visible(settings.history), settings, chartTheme(), acfHover);
+    const result = drawLiveAcf(canvas, view.visible(settings.history), settings, chartTheme(), acfHover, reuse);
     byId("acf-summary").textContent = result ? formatAcfSummary(result.model) : "";
   }
   {
@@ -674,9 +674,9 @@ function startDashboard() {
     canvas.addEventListener("mousemove", (event) => {
       const rect = canvas.getBoundingClientRect();
       acfHover = {x: event.clientX - rect.left, y: event.clientY - rect.top};
-      drawAcfPanel(true);
+      drawAcfPanel(true, true);
     });
-    canvas.addEventListener("mouseleave", () => { acfHover = null; drawAcfPanel(true); });
+    canvas.addEventListener("mouseleave", () => { acfHover = null; drawAcfPanel(true, true); });
   }
 
   function drawAll() {

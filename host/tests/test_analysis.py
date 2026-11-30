@@ -5,6 +5,12 @@ import json
 import pytest
 from pydantic import ValidationError
 
+from uwb_lab.analysis import pooled_power_spectrum
+
+
+def power_spectrum(values, times, seq):
+    return pooled_power_spectrum([("Run", values, times, seq)])
+
 
 def test_analysis_contracts():
     from uwb_lab.analysis import AnalysisRequest, AnalysisResult
@@ -95,8 +101,6 @@ def test_every_distribution_fit_draws_histogram_plus_curve_and_compares_models()
 def test_psd_recovers_device_timed_tone_and_checks_thresholds():
     import numpy as np
 
-    from uwb_lab.analysis import power_spectrum
-
     times = np.arange(1000) * 100
     seq = np.arange(1000)
     values = np.sin(2 * np.pi * 1.25 * times / 1000)
@@ -165,8 +169,6 @@ def test_pooled_psd_weights_individual_samples_without_joining_run_boundaries():
 
 def test_gapped_spectrum_recovers_tone_from_actual_timestamps_without_interpolation():
     import numpy as np
-
-    from uwb_lab.analysis import power_spectrum
 
     rng = np.random.default_rng(24)
     sequences = np.arange(1000)
@@ -310,8 +312,6 @@ def test_spectrum_flags_a_wandering_tone_and_separates_it_from_white_noise():
 
 def test_gapped_spectrum_handles_constants_but_still_rejects_resets_and_short_runs():
     import numpy as np
-
-    from uwb_lab.analysis import power_spectrum
 
     sequences = np.arange(64)
     times = sequences * 100

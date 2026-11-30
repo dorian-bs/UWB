@@ -650,7 +650,7 @@ async def start_experiment(payload: BatchInput) -> dict[str, Any]:
             runtime.experiment_task.cancel()
             with suppress(asyncio.CancelledError):
                 await runtime.experiment_task
-        if (payload.bidirectional or payload.alternate_runs) and not runtime.can_swap:
+        if payload.swaps_per_run and not runtime.can_swap:
             raise HTTPException(
                 status_code=409, detail="Direction swapping needs the dual-serial hardware source"
             )

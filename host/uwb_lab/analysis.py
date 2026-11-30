@@ -520,12 +520,6 @@ ACF_LAGS = [*range(1, 21), *sorted({int(round(20 * 1.12**step)) for step in rang
 ACF_MAX_LAG = 2000
 
 
-def power_spectrum(
-    values: NDArray[np.float64], time_ms: NDArray[np.int64], seq: NDArray[np.int64]
-) -> AnalysisResult:
-    return pooled_power_spectrum([("Run", values, time_ms, seq)])
-
-
 def pooled_power_spectrum(runs: list[SpectrumRun], acf_highpass: int = 0) -> AnalysisResult:
     eligible = [run for run in runs if len(run[1]) >= SPECTRUM_MIN_SAMPLES]
     if not eligible:

@@ -15,10 +15,19 @@ function experimentPayload(fields) {
     interval_s: numeric("interval_s", false, 0),
     start_delay_s: numeric("start_delay_s", false, 0),
     manual_start: fields.manual_start === true || fields.manual_start === "on",
-    bidirectional: fields.bidirectional === true || fields.bidirectional === "on",
-    swap_every_s: fields.swap_every_s === undefined ? 30 : numeric("swap_every_s", false, 5),
-    alternate_runs: fields.alternate_runs === true || fields.alternate_runs === "on",
+    swaps_per_run: fields.swaps_per_run === undefined ? 0 : numeric("swaps_per_run", true, 0),
   };
+}
+
+// Swaps split a run into swaps + 1 equal segments; an odd swap count gives each direction the same number of them.
+function swapSpacing(durationS, swaps) {
+  if (!Number.isInteger(swaps) || swaps < 0) return { error: "Enter a whole number of swaps, 0 or more." };
+  if (swaps === 0) return { off: true };
+  if (swaps % 2 === 0) return { error: `Use 0 or an odd number of swaps (try ${swaps + 1}) so both directions get equal measurement time.` };
+  if (!(durationS > 0)) return { error: "Enter a run length first." };
+  const spacing = durationS / (swaps + 1);
+  if (spacing < 5) return { error: `Only ${spacing.toFixed(1)} s between swaps; at least 5 s is needed.` };
+  return { spacing, perDirection: durationS / 2 };
 }
 
 function experimentTotalRemaining(state) {
@@ -49,7 +58,18 @@ function experimentLocked(experiment) {
 function startExperimentPanel({ request, showError, refreshStatus }) {
   const byId = (id) => document.getElementById(id);
   let submitting = false;
-  byId("experiment-form").addEventListener("submit", async (event) => {
+  const form = byId("experiment-form");
+  function showSwapSpacing() {
+    const note = byId("swap-spacing");
+    const result = swapSpacing(Number(form.elements.duration_s.value), Number(form.elements.swaps_per_run.value));
+    note.hidden = Boolean(result.off);
+    note.textContent = result.error ||
+      `Swap every ${result.spacing.toFixed(1)} s`;
+    note.classList.toggle("error", Boolean(result.error));
+  }
+  form.addEventListener("input", showSwapSpacing);
+  showSwapSpacing();
+  form.addEventListener("submit", async (event) => {
     event.preventDefault();
     showError("experiment-error", "");
     submitting = true;
@@ -119,4 +139,4 @@ function startExperimentPanel({ request, showError, refreshStatus }) {
   };
 }
 
-if (typeof module !== "undefined") module.exports = { experimentPayload, experimentLocked };
+if (typeof module !== "undefined") module.exports = { experimentPayload, experimentLocked, swapSpacing };

@@ -130,10 +130,6 @@ class LookupModel(NoiseModel):
         out = np.array([cache[k] for k in keys])
         return out[:, 0], out[:, 1]
 
-    def share_known(self, df: pd.DataFrame) -> float:
-        """Share of rows whose condition was seen in training (the rest use the global fallback)."""
-        return 1.0 if not self.by else float(np.mean([k in self.table for k in self._key(df)]))
-
 
 class ParametricModel(NoiseModel):
     """Bias and log-variance both linear in covariates; generalises to unseen condition combinations.

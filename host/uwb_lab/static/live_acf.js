@@ -103,7 +103,7 @@ function formatAcfSummary(model) {
   return parts.join(" · ");
 }
 
-function drawLiveAcf(canvas, samples, settings, theme, hover = null) {
+function drawLiveAcf(canvas, samples, settings, theme, hover = null, reuse = false) {
   const box = canvas.getBoundingClientRect(), scale = window.devicePixelRatio || 1;
   canvas.width = Math.max(1, Math.floor(box.width * scale)); canvas.height = Math.max(1, Math.floor(box.height * scale));
   const ctx = canvas.getContext("2d");
@@ -111,7 +111,9 @@ function drawLiveAcf(canvas, samples, settings, theme, hover = null) {
   const width = box.width, height = box.height;
   ctx.fillStyle = theme.panel; ctx.fillRect(0, 0, width, height);
   ctx.font = "11px ui-monospace, monospace";
-  const model = computeLiveAcf(samples, settings);
+  // A hover-only redraw reuses the last computed model so the plot cannot change under the cursor.
+  const cached = reuse && canvas._acf && canvas._acf.settings === settings ? canvas._acf : null;
+  const model = cached ? cached.model : computeLiveAcf(samples, settings);
   if (!model) {
     ctx.fillStyle = theme.text; ctx.textAlign = "center";
     ctx.fillText(`Collecting data: needs 40 samples with one expected distance, direction and prior of ${settings.signal}`, width / 2, height / 2);
@@ -160,7 +162,7 @@ function drawLiveAcf(canvas, samples, settings, theme, hover = null) {
   ctx.textAlign = "center"; ctx.fillText("Autocorrelation", 0, 0);
   ctx.restore();
   ctx.textAlign = "center"; ctx.fillText("Lag (samples, log scale)", (area.left + area.right) / 2, height - 8);
-  canvas._acf = {model, area};
+  canvas._acf = {settings, model, area};
   if (hover && hover.x >= area.left && hover.x <= area.right && hover.y >= area.top && hover.y <= area.bottom) {
     let nearest = 0;
     model.lags.forEach((lag, index) => { if (Math.abs(px(lag) - hover.x) < Math.abs(px(model.lags[nearest]) - hover.x)) nearest = index; });
