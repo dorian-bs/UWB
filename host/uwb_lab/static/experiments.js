@@ -23,7 +23,7 @@ function experimentPayload(fields) {
 function swapSpacing(durationS, swaps) {
   if (!Number.isInteger(swaps) || swaps < -1) return { error: "Enter a whole number of swaps: -1, 0 or an odd number." };
   if (swaps === -1) return { off: true };
-  if (swaps === 0) return { message: "Direction alternates between runs (run 1 as is, run 2 opposite, ...)." };
+  if (swaps === 0) return { message: "Direction alternates between runs." };
   if (swaps % 2 === 0) return { error: `Use -1, 0 or an odd number of swaps (try ${swaps + 1}) so both directions get equal measurement time.` };
   if (!(durationS > 0)) return { error: "Enter a run length first." };
   const spacing = durationS / (swaps + 1);

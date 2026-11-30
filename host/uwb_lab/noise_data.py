@@ -191,7 +191,7 @@ def build_dataset(
 
 
 def quality_gates(runs: pd.DataFrame, min_samples: int = 100, min_diag: float = 0.95) -> pd.DataFrame:
-    """Flag runs failing the campaign gates from docs/EXPERIMENTS_AND_VALIDATION.md (diag coverage >= 95%)."""
+    """Flag runs failing the campaign gates from docs/EXPERIMENTS.md (diag coverage >= 95%)."""
     out = runs.copy()
     out["ok_samples"] = out["n_valid"] >= min_samples
     out["ok_diag"] = out["diag_coverage"] >= min_diag

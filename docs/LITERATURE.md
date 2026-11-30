@@ -1,40 +1,14 @@
-# Literature and Theory Work
+# Literature
 
-This file preserves the references supplied in the project brief and connects them to implementation and experimental decisions. Verify bibliographic metadata against the original papers before final publication.
+Project bibliography. Verify metadata against the original papers before publishing.
 
-## Reading priorities
+Why each matters:
 
-### Experimental foundations
-
-- **Marano et al. [4]:** extract experimental LOS/NLOS features, identification assumptions, mitigation strategy, labels, and evaluation metrics. Use it to challenge the planned transition experiments and LOS/NLOS baselines.
-- **Zwirello et al. [3]:** extract architecture, calibration, indoor measurement design, and reported error behavior. Use it to refine hardware characterization and systematic-error controls.
-- **Dardari et al. [6]:** extract the physical/statistical sources of multipath ranging error and expected signal observables. Use it to justify which DW3000 diagnostics must be recorded.
-
-### Localization and calibration context
-
-- **Prorok and Martinoli [2]:** extract spatial error modeling and collaboration assumptions. Use it to connect two-node range correction to future localization experiments.
-- **Canepa et al. [1]:** extract automatic calibration workflow, mobile-robot assumptions, and evaluation design. Use it when designing antenna-delay calibration and downstream robot experiments.
-
-### Survey and terminology
-
-- **Alarifi et al. [5]:** use for technology context, taxonomy, and comparison with other indoor positioning methods. Prefer primary sources for detailed algorithmic claims.
-
-## Extraction template
-
-For each paper, record:
-
-- Measurement hardware and radio configuration.
-- Environment, geometry, motion, obstacles, and sample count.
-- Ground-truth method and uncertainty.
-- Raw observables and engineered features.
-- Noise assumptions and model equations.
-- LOS/NLOS label definition and synchronization.
-- Train/test split unit and leakage risks.
-- Metrics, baselines, uncertainty, and reported limitations.
-- Elements reproducible with the present DW3000 setup.
-- One concrete decision the paper supports or challenges.
-
-Store notes in a reference manager or separate literature notes; keep only project-level conclusions and decisions here.
+- **[4] Marano et al.**: LOS/NLOS features, identification and mitigation, evaluation metrics.
+- **[3] Zwirello et al.**: UWB system architecture, calibration, indoor error behaviour.
+- **[6] Dardari et al.**: sources of multipath ranging error; which signal observables to record.
+- **[2] Prorok and Martinoli**, **[1] Canepa et al.**: spatial error models, automatic calibration with a mobile robot.
+- **[5] Alarifi et al.**: survey/terminology.
 
 ## Project bibliography
 

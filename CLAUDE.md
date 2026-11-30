@@ -29,7 +29,7 @@ pipelines unless asked.
 | `epuck-stm32-main/Core/Src/main.c` | CubeMX-generated; project logic only inside `USER CODE` blocks | Edit carefully |
 | `epuck-esp32-main/main/main.c` | UART↔TCP bridge, Wi-Fi station | Transport only |
 | `scripts/` | Setup, build, flash, run wrappers | Keep thin |
-| `docs/` | Project context, architecture, plan, status | Keep current |
+| `docs/` | Code map, reference, experiments guide | Keep current |
 | `archive/` | Old firmware copies. **Ignored by Git. Never edit or cite.** | — |
 
 ## Working without hardware (the normal case)
@@ -60,14 +60,14 @@ The STM32 emits one compact JSON line per successful exchange, mixed into human-
 logs. The host ignores any line it cannot parse.
 
 ```json
-{"type":"range","v":1,"board":1,"peer":2,"seq":42,"time_ms":41000,"raw_m":2.1234,"corrected_m":2.1012,"valid":true}
+{"type":"range","v":2,"board":1,"peer":2,"seq":42,"time_ms":41000,"raw_m":2.1234,"corrected_m":2.1012,"valid":true,"radio_revision":5, ...}
 ```
 
-Emitted at `epuck-stm32-main/ThirdParty/qorvo_dw3/platform/qorvo_port.c:1155`.
+Emitted in `epuck-stm32-main/ThirdParty/qorvo_dw3/platform/qorvo_port.c` (search `"type\":\"range`); full schema in `docs/REFERENCE.md`.
 Parsed by `parse_range_line()` in `host/uwb_lab/core.py`.
 
 **Changing this record means editing both sides in the same change, bumping `v`, updating
-`docs/ARCHITECTURE.md`, and updating the test fixtures.** Adding a field the parser does not know
+`docs/REFERENCE.md`, and updating the test fixtures.** Adding a field the parser does not know
 about is safe (it is ignored); removing or renaming one is not.
 
 ## Conventions that matter here
@@ -93,8 +93,8 @@ about is safe (it is ignored); removing or renaming one is not.
 - Ranging runs at ~1 Hz. That is a bring-up value, not a research target — raising it is a real
   task with its own measurement, not a constant to tweak.
 - The TX/initiator board is the only one that emits range telemetry.
-- The JSON record carries no radio diagnostics (RSSI, first-path power, CIR) yet — adding them is a
-  known planned task, see `docs/IMPLEMENTATION_STATUS.md`.
+- No full CIR snapshots, boot IDs, or firmware build IDs are recorded yet (v2 records do carry DW3000
+  diagnostics). Radio revisions reset on boot, so restart a recording after rebooting a board.
 - The ESP32 bridge accepts a single unauthenticated TCP client. Fine for a trusted lab network,
   deliberately not hardened.
 - Priors are in-memory and reset when the host restarts.
@@ -105,11 +105,10 @@ about is safe (it is ignored); removing or renaming one is not.
 
 | File | Read it when |
 | --- | --- |
-| `docs/PROJECT_CONTEXT.md` | You need the research goal, scope, or vocabulary |
-| `docs/ARCHITECTURE.md` | You need firmware/codebase detail, a schema, protocol, or prior semantics |
-| `docs/IMPLEMENTATION_STATUS.md` | You need current status, integration history, or a planned phase |
-| `docs/EXPERIMENTS_AND_VALIDATION.md` | You are doing analysis, splits, or evaluation |
-| `README.md` | Hardware bring-up, flashing, serial ports, monitor commands |
+| `README.md` | Setup, hardware bring-up, running and using the dashboard |
+| `docs/CODEMAP.md` | You need to know what each module/file does and where to change something |
+| `docs/REFERENCE.md` | You need a schema, the USB control protocol, the HTTP API, or storage formats |
+| `docs/EXPERIMENTS.md` | You are doing analysis, experiment design, or radio-parameter interpretation |
 
-When a feature becomes usable or a limitation disappears, update
-`docs/IMPLEMENTATION_STATUS.md` — it is the file that goes stale first.
+Docs describe the code as it is, with no implementation history. When behaviour changes, update the
+matching doc in the same change.
