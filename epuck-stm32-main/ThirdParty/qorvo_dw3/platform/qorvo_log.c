@@ -4,7 +4,7 @@
 
 #include "main.h"
 
-#define RING_SIZE       4096U /* power of two */
+#define RING_SIZE       8192U /* power of two; holds ~10 v3 range records */
 #define RING_MASK       (RING_SIZE - 1U)
 #define ENTRY_HEADER    3U    /* JSON flag, then 16-bit length */
 #define DEBUG_RESERVE   1024U /* kept free for JSON range records */

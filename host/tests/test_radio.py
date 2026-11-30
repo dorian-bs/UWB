@@ -853,3 +853,19 @@ def test_swap_roles_failure_restores_roles_and_pauses():
         asyncio.run(control.swap_roles())
     assert control.direction == "forward"
     assert not tx.snapshot["running"] and not rx.snapshot["running"]
+
+
+def test_cir_rate_is_sent_to_both_boards_and_identity_is_kept():
+    control, tx, rx = pair()
+    asyncio.run(control.refresh())
+    asyncio.run(control.set_cir(100))
+    assert ("CIR", (100,)) in tx.commands and ("CIR", (100,)) in rx.commands
+    asyncio.run(control.set_cir(0))
+    assert tx.commands[-1] == ("CIR", (0,))
+
+    radio = radio_module()
+    state = {**tx.snapshot, "boot": "0badf00d", "fw": "abc12345-dirty@2611301530"}
+    assert radio.BoardState.model_validate(state).boot == "0badf00d"
+    with pytest.raises(ValidationError):
+        radio.BoardState.model_validate({**tx.snapshot, "boot": "not-hex"})
+    assert radio.BoardState.model_validate(tx.snapshot).boot is None  # firmware without identity

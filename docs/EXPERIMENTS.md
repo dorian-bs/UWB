@@ -86,7 +86,7 @@ RF limits. Settings apply to both boards and are volatile except for the flash-s
 
 **Rate.** Controls when the initiator starts an exchange; a distance exists only after a complete exchange.
 Measured on USB: 100 % exchange success and ≥97 % yield down to 20 ms; 15 ms 96 %, 10 ms 85 % (period stretch, not
-lost exchanges). ESP32/UART is complete only to ~20 Hz. Preamble length does not change the achievable rate
+lost exchanges). ESP32/UART is complete only to ~20 Hz (≈ 14 Hz with the ~700-byte v3 records). Preamble length does not change the achievable rate
 (20 and 50 Hz gave 95–100 % for every preamble). Higher rates resolve faster change but add airtime/logging load and
 give correlated rather than independent samples. *Observed rate* = `(n−1)/(last−first arrival)` over the latest ≤100
 arrivals within 30 s; shown beside the requested rate; windows restart on any radio change. It is a host-arrival
@@ -145,7 +145,8 @@ Packet success, a smoother line or smaller rolling spread alone does not show be
 
 ## Data-quality checks
 
-Inspect counts and plots before trusting a recording: required fields/units, unique `(board, boot, seq)`, gaps,
+Inspect counts and plots before trusting a recording: required fields/units, unique `(board, boot, seq)` (the `boot`
+id exists from record v3; a changed id inside a run means a reboot and fails the notebook gates), gaps,
 duplicates, reordering, monotonic device time, expected vs received count, unambiguous prior intervals. Declare
 exclusion rules before evaluating and report counts by reason. Flag, never silently delete, out-of-bounds values.
 

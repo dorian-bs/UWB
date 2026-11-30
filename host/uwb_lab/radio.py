@@ -102,6 +102,9 @@ class BoardState(BaseModel):
     tx_ant_dly: int | None = Field(default=None, ge=0, le=65535)
     rx_ant_dly: int | None = Field(default=None, ge=0, le=65535)
     jitter_ms: int | None = Field(default=None, ge=0, le=MAX_JITTER_MS)
+    # Identify the boot and the firmware image (newer firmware only).
+    boot: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}$")
+    fw: str | None = Field(default=None, max_length=64)
 
 
 class ControlReply(BoardState):
@@ -455,6 +458,28 @@ class RadioControl:
             board.role = role  # type: ignore[attr-defined]
             await board.command("ROLE", role.upper())
         self.boards = boards
+
+    async def set_cir(self, every: int) -> dict[str, Any]:
+        """Ask both boards for a raw CIR window every N-th exchange (0 = off).
+
+        Volatile on the board: it survives radio changes and role swaps but not a reboot.
+        """
+        if self.busy:
+            raise ControlError("Another radio operation is in progress")
+        async with self.lock:
+            for role, board in self.boards.items():
+                if not board.connected:
+                    raise ControlError(f"{role}: USB board disconnected")
+                try:
+                    await board.command("CIR", every)
+                except ControlError as error:
+                    if "invalid_command" in str(error):
+                        raise ControlError(
+                            "Board firmware does not support CIR; reflash both boards"
+                        ) from error
+                    raise
+            self.record(f"cir_every_{every}")
+            return self.status()
 
     async def swap_roles(self) -> dict[str, Any]:
         """Exchange the initiator and responder boards, then restart them as they were."""

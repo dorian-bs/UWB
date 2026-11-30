@@ -19,6 +19,7 @@ Conditions that the host does not record structurally come from three places, la
 from __future__ import annotations
 
 import json
+import os
 import pickle
 import re
 from dataclasses import dataclass, field
@@ -30,8 +31,9 @@ import pandas as pd
 from . import physics
 
 ROOT = Path(__file__).resolve().parents[2]
-EXPERIMENTS = ROOT / "data" / "sessions" / "experiments"
-CONDITIONS_CSV = ROOT / "notebooks" / "conditions.csv"
+# Overridable for dry runs on a copy of the data (UWB_EXPERIMENTS, UWB_CONDITIONS_CSV).
+EXPERIMENTS = Path(os.environ.get("UWB_EXPERIMENTS", ROOT / "data" / "sessions" / "experiments"))
+CONDITIONS_CSV = Path(os.environ.get("UWB_CONDITIONS_CSV", ROOT / "notebooks" / "conditions.csv"))
 CACHE_DIR = ROOT / "notebooks" / ".cache"
 
 # Positioning rig in use from each date on (UTC). Add a row when the mechanical setup changes.
@@ -52,7 +54,12 @@ SAMPLE_BATCH_COLUMNS = ["batch", "date", "distance_m", *LABELS, *RADIO, "swap_mo
 DIAGNOSTICS = ["rx_power_dbm", "fp_power_dbm", "fp_gap_db"]
 CIR = ["ipatov_power", "ipatov_f1", "ipatov_f2", "ipatov_f3", "ipatov_accum_count", "cia_diag1"]
 TIMING = ["ra_dtu", "rb_dtu", "da_dtu", "db_dtu"]
-_CACHE_VERSION = 2
+# Record v3: diagnostics of the responder's POLL ("pl_") and FINAL ("fn_") receptions, die temperatures
+# (initiator / responder) and the boot id. All NaN / None for older recordings.
+PEER_RAW = [f"{p}{n}" for p in ("pl_", "fn_") for n in ("fp_index", "accum", "power", "f1", "f2", "f3")]
+PEER_DIAG = [f"{p}{n}" for p in ("pl_", "fn_") for n in ("rx_power_dbm", "fp_power_dbm", "fp_gap_db")]
+TEMPS = ["temp_init_c", "temp_resp_c"]
+_CACHE_VERSION = 3
 BATCH_FIELDS = {
     "batch_id", "short", "name", "notes", "started_at", "date", "outcome", "source", "n_runs_planned",
     "n_runs", "run_duration_s", "swaps_per_run", "swap_mode", "prior_m", "prior_uncertainty_m", "period_ms",
@@ -156,6 +163,8 @@ def _batch_row(folder: Path, m: dict) -> dict:
         "rate_hz": round(1000.0 / tx["period_ms"], 3) if tx.get("period_ms") else np.nan,
         "jitter_ms": tx.get("jitter_ms", 0) or 0,
         **{f"ant_dly_b{b}": s.get("tx_ant_dly") for b, s in sorted(boards.items())},
+        **{f"fw_b{b}": s.get("fw") for b, s in sorted(boards.items())},
+        **{f"boot_b{b}": s.get("boot") for b, s in sorted(boards.items())},
         "folder": str(folder),
     }
 
@@ -337,7 +346,8 @@ def _read_run(path: Path, cache: bool) -> pd.DataFrame:
                 except json.JSONDecodeError:
                     continue
     cols = ["v", "board", "peer", "seq", "time_ms", "host_time", "raw_m", "valid", "direction",
-            "radio_revision", "ipatov_fp_index", *CIR, *TIMING, *DIAGNOSTICS]  # fmt: skip
+            "radio_revision", "ipatov_fp_index", *CIR, *TIMING, *DIAGNOSTICS, *PEER_RAW, *PEER_DIAG,
+            *TEMPS, "boot"]  # fmt: skip
     df = pd.DataFrame(records).reindex(columns=cols)
     df["host_time"] = pd.to_datetime(df["host_time"], format="ISO8601", utc=True)
     if cache:
@@ -399,6 +409,15 @@ def load_samples(
     low = s["board"] < s["peer"]
     s["clock_ppm_lowid"] = np.where(low, s["clock_ppm"], -s["clock_ppm"])  # lower board id vs the other
     s["fp_phase"] = physics.fp_phase(s["ipatov_fp_index"])
+    for p in ("pl_", "fn_"):  # responder receptions (v3 records; NaN otherwise)
+        s[f"{p}fp_phase"] = physics.fp_phase(s[f"{p}fp_index"])
+        s[f"{p}fp_tap"] = physics.fp_tap(s[f"{p}fp_index"])
+    w = physics.rx_timestamp_weights(*t)
+    s["w_ans_rx"], s["w_poll_rx"], s["w_final_rx"] = w["w_answer_rx"], w["w_poll_rx"], w["w_final_rx"]
+    s["has_v3"] = s["pl_fp_index"].notna()
+    for b in (1, 2):  # die temperature per board, whichever role it had in the exchange
+        mine = np.where(s["board"] == b, s["temp_init_c"], np.nan)
+        s[f"temp_b{b}_c"] = np.where(s["peer"] == b, s["temp_resp_c"], mine)
     s["fp_tap"] = physics.fp_tap(s["ipatov_fp_index"])
     s["initiator"] = "b" + s["board"].astype("Int64").astype(str)
     for col in ("batch_id", "run", "unit", "batch", "direction", "initiator"):
@@ -408,7 +427,8 @@ def load_samples(
 
 def _tag_columns(batches: pd.DataFrame) -> list[str]:
     """Label columns created from free-form tags or added by hand to the conditions CSV."""
-    return [c for c in batches.columns if c not in BATCH_FIELDS and not c.startswith("ant_dly")]
+    hidden = ("ant_dly", "fw_b", "boot_b")
+    return [c for c in batches.columns if c not in BATCH_FIELDS and not c.startswith(hidden)]
 
 
 # ----------------------------------------------------------------------------------------- dataset
@@ -455,6 +475,50 @@ def load(
     return Dataset(batches.reset_index(drop=True), runs, samples)
 
 
+# ------------------------------------------------------------------------------------------ CIR
+
+
+def load_cir(ds: Dataset) -> pd.DataFrame:
+    """Raw CIR windows (``cir.ndjson`` next to a run's telemetry), joined to their range samples.
+
+    One row per window: ``re`` / ``im`` are arrays of the window's complex samples, ``first_tap`` the
+    accumulator index of its first sample, plus the matching sample's ``err_m``, ``fp_gap_db`` and
+    ``unit``. Empty (with the columns) when no run recorded windows: enable them with
+    ``POST /api/radio/cir`` (``CIR`` firmware command) before the batch.
+    """
+    rows = []
+    for r in ds.runs.itertuples():
+        path = Path(r.path).parent / "cir.ndjson"
+        if not path.exists():
+            continue
+        with path.open(encoding="utf-8") as f:
+            for line in f:
+                try:
+                    w = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                rows.append({**w, "run": r.run, "batch_id": r.batch_id})
+    cols = ["run", "board", "seq", "fp_index", "first_tap", "re", "im", "boot"]
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    cir = pd.DataFrame(rows)
+    keep = [
+        "run",
+        "board",
+        "seq",
+        "unit",
+        "err_m",
+        "fp_gap_db",
+        "rx_power_dbm",
+        "fp_phase",
+        "t_s",
+        "direction",
+    ]
+    keys = ds.samples[keep].assign(run=lambda d: d["run"].astype(str))
+    cir["run"] = cir["run"].astype(str)
+    return cir.merge(keys, on=["run", "board", "seq"], how="left")
+
+
 # ----------------------------------------------------------------------------------------- quality
 
 
@@ -464,7 +528,9 @@ def run_quality(
     """Per-run acquisition health computed from the samples themselves, with pass/fail gates.
 
     ``missing`` = sequence numbers skipped inside a segment, ``backsteps`` = non-increasing device time,
-    ``outliers`` = samples further than 8 MAD-sigma from the run median (flagged, never removed).
+    ``outliers`` = samples further than 8 MAD-sigma from the run median (flagged, never removed),
+    ``reboots`` = boot-id changes of a board inside the run (such a run fails the gate: radio revisions
+    and clocks restarted), ``v3_coverage`` = share of samples carrying the responder diagnostics.
     """
     s = ds.samples
     rows = []
@@ -485,6 +551,10 @@ def run_quality(
                 "backsteps": int((dt <= 0).sum()),
                 "diag_coverage": float(g["rx_power_dbm"].notna().mean()),
                 "outliers": int((np.abs(e - np.median(e)) > 8 * mad).sum()) if mad > 0 else 0,
+                "reboots": int(max(0, g.groupby("board", observed=True)["boot"].nunique().max() - 1))
+                if g["boot"].notna().any()
+                else 0,
+                "v3_coverage": float(g["pl_fp_index"].notna().mean()),
             }
         )
     q = pd.DataFrame(rows).merge(
@@ -492,7 +562,7 @@ def run_quality(
     )
     q["yield_pct"] = 100.0 * q["n"] / (q["n"] + q["missing"])
     q["ok"] = (q["n"] >= min_samples) & (q["yield_pct"] >= min_yield_pct) & (q["diag_coverage"] >= min_diag)
-    q["ok"] &= q["backsteps"] == 0
+    q["ok"] &= (q["backsteps"] == 0) & (q["reboots"] == 0)
     return q
 
 

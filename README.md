@@ -59,7 +59,7 @@ lists all options. The server binds to `127.0.0.1:8000`.
 | Source | Radio control, calibration apply, swap | Notes |
 | --- | --- | --- |
 | `demo`, `replay` | no | no boards needed |
-| `tcp` | no | one trusted client, no auth; complete only up to ~20 Hz |
+| `tcp` | no | one trusted client, no auth; complete only up to ~14 Hz (v3 records are ~700 bytes on the 115200-baud UART) |
 | `serial` | no | one board |
 | `dual-serial` | **yes** | the full-featured mode; carries every sample |
 
@@ -125,10 +125,11 @@ data/loss_probe/                         `make probe-loss` outputs
 
 ## 7. Limits to know about
 
-- Default ranging period is 1 s; the host allows up to 50 Hz (≥97 % yield on USB). ESP32/TCP is complete only to ~20 Hz.
+- Default ranging period is 1 s; the host allows up to 50 Hz (≥97 % yield on USB). ESP32/TCP is complete only to ~14 Hz.
 - Only the current initiator emits range telemetry.
 - Priors are in memory and reset on host restart (revisions are saved while recording).
-- Recordings keep parsed range records, not raw debug bytes or upstream losses; no boot IDs or firmware build IDs yet.
+- Recordings keep parsed range records, not raw debug bytes or upstream losses. Record v3 adds a boot id per board and the control ACK reports the firmware build (`fw`), both stored in `radio.ndjson`.
+- **Flash both boards with the same firmware** (`make stm-flash` does): the REPORT frame carries a v3 extension, and a pair of different firmware versions measures nothing.
 - The ESP32 bridge accepts one unauthenticated client: trusted lab network only.
 - Random-jitter timing and `ROLE` swapping are implemented and unit-tested; validate them on hardware before relying on them.
 

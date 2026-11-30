@@ -9,7 +9,7 @@
  * and written out by qorvo_log_drain() from the main loop. The interrupt therefore
  * never waits on the 115200-baud UART or on a busy USB endpoint.
  */
-#define QORVO_LOG_LINE_MAX 512U
+#define QORVO_LOG_LINE_MAX 1024U /* the v3 range record is ~700 bytes */
 
 typedef struct {
     volatile uint32_t drop;          /* lines that did not fit in the ring */

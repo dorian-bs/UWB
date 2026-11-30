@@ -501,3 +501,117 @@ def add_phase_corrected(
     samples["phase_term_m"] = out_of_fold(samples, factory, "harmonic_part", group)
     samples["err_pc_m"] = samples["err_m"] - samples["phase_term_m"]
     return samples
+
+
+# ------------------------------------------------------------------ all three receptions (v3 records)
+
+# reception -> (column of its first-path phase, column of its range weight, column of the receiving board)
+RECEPTIONS = {
+    "answer": ("fp_phase", "w_ans_rx", "board"),  # initiator receives the ANSWER
+    "poll": ("pl_fp_phase", "w_poll_rx", "peer"),  # responder receives the POLL
+    "final": ("fn_fp_phase", "w_final_rx", "peer"),  # responder receives the FINAL
+}
+
+
+class ReceiverPhaseModel:
+    """``err = offset[initiator] + sum_k w_k * g_{board_k}(phase_k)`` over the logged receptions.
+
+    Each *receiving board* has one periodic first-path-phase curve ``g`` (``k`` harmonics) shared by all
+    its receptions; every reception contributes with its DS-TWR range weight ``w`` (0.50 ANSWER at the
+    initiator, 0.35 POLL and 0.15 FINAL at the responder, see ``physics.rx_timestamp_weights``). With
+    ``receptions=("answer",)`` this is the single-reception correction of notebook 03 section 3; adding
+    ``"poll"`` and ``"final"`` (v3 records) tests whether the responder's receptions explain the rest.
+    ``share=False`` fits a separate curve per (board, reception) instead: if the shared model scores as
+    well on held-out batches, the curve is a property of the receiver, not of the frame type.
+    Fitted by ridge least squares; rows need finite phases for the chosen receptions.
+    """
+
+    def __init__(
+        self,
+        k: int = 3,
+        receptions: Sequence[str] = ("answer", "poll", "final"),
+        share: bool = True,
+        ridge: float = 1e-8,
+    ):
+        self.k, self.receptions, self.share, self.ridge = k, tuple(receptions), share, ridge
+
+    def _keys(self) -> list[tuple[int, str | None]]:
+        rs = [None] if self.share else list(self.receptions)
+        return [(b, r) for b in self.boards for r in rs]
+
+    def _blocks(self, df: pd.DataFrame) -> dict[tuple[int, str | None], dict[str, np.ndarray]]:
+        """Per curve key, the design columns contributed by each reception (zeros when not applicable)."""
+        out = {}
+        for board, only in self._keys():
+            per = {}
+            for r in self.receptions:
+                phase, weight, rx = RECEPTIONS[r]
+                on = (df[rx].to_numpy() == board) * df[weight].to_numpy(float)
+                if only is not None and r != only:
+                    on = on * 0.0
+                per[r] = harmonic_basis(df[phase].to_numpy(float), self.k) * on[:, None]
+            out[(board, only)] = per
+        return out
+
+    def _block(self, df: pd.DataFrame) -> np.ndarray:
+        return np.column_stack([sum(per.values()) for per in self._blocks(df).values()])
+
+    def _design(self, df: pd.DataFrame) -> np.ndarray:
+        init = df["board"].to_numpy()
+        offsets = [(init == b).astype(float) for b in self.boards]
+        return np.column_stack([*offsets, self._block(df)])
+
+    def fit(self, train: pd.DataFrame) -> ReceiverPhaseModel:
+        self.boards = sorted(set(train["board"]) | set(train["peer"]))
+        x, y = self._design(train), train["err_m"].to_numpy(float)
+        a = x.T @ x + self.ridge * len(x) * np.eye(x.shape[1])
+        self.beta = np.linalg.solve(a, x.T @ y)
+        self.n_offsets = len(self.boards)
+        return self
+
+    def phase_term(self, df: pd.DataFrame) -> np.ndarray:
+        """The predicted periodic part of the error (metres), without the per-initiator offset."""
+        return self._block(df) @ self.beta[self.n_offsets :]
+
+    def terms(self, df: pd.DataFrame) -> dict[str, np.ndarray]:
+        """The phase term split by reception: ``{"answer": ..., "poll": ..., "final": ...}`` (metres)."""
+        width, out = 2 * self.k, {r: np.zeros(len(df)) for r in self.receptions}
+        for i, per in enumerate(self._blocks(df).values()):
+            coef = self.beta[self.n_offsets + i * width : self.n_offsets + (i + 1) * width]
+            for r, cols in per.items():
+                out[r] += cols @ coef
+        return out
+
+    def curve(self, board: int, grid: np.ndarray, reception: str | None = None) -> np.ndarray:
+        """The receiver curve ``g`` of one board (metres per unit range weight) on a phase grid."""
+        i = self._keys().index((board, None if self.share else reception))
+        start = self.n_offsets + i * 2 * self.k
+        return harmonic_basis(grid, self.k) @ self.beta[start : start + 2 * self.k]
+
+
+def add_phase_corrected_full(
+    samples: pd.DataFrame,
+    k: int = 3,
+    receptions: Sequence[str] = ("answer", "poll", "final"),
+    group: str = "batch",
+    suffix: str = "full",
+    share: bool = True,
+) -> pd.DataFrame:
+    """Add ``phase_term_<suffix>_m`` and ``err_pc_<suffix>_m`` from a cross-fitted ``ReceiverPhaseModel``.
+
+    Rows lacking a phase of any chosen reception (records before v3) get NaN. The curve of a batch is
+    always learnt on the *other* batches (a single batch is fitted in-sample).
+    """
+    cols = [RECEPTIONS[r][0] for r in receptions]
+    ok = samples[cols].notna().all(axis=1).to_numpy()
+    term = np.full(len(samples), np.nan)
+    labels = samples[group].astype(str).to_numpy()
+    groups = np.unique(labels[ok])
+    for g in groups:
+        test = ok & (labels == g)
+        train = ok & (labels != g) if len(groups) > 1 else test
+        model = ReceiverPhaseModel(k, receptions, share).fit(samples[train])
+        term[test] = model.phase_term(samples[test])
+    samples[f"phase_term_{suffix}_m"] = term
+    samples[f"err_pc_{suffix}_m"] = samples["err_m"] - term
+    return samples

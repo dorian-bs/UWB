@@ -14,7 +14,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .analysis import METHODS, AnalysisRequest
 from .analysis_jobs import AnalysisService
@@ -80,7 +80,7 @@ class Runtime:
     def health(self) -> dict[str, int]:
         values = {
             key: getattr(self.state, key)
-            for key in ("total_samples", "ignored_lines", "malformed_lines", "sequence_gaps")
+            for key in ("total_samples", "ignored_lines", "malformed_lines", "sequence_gaps", "boot_changes")
         }
         if self.radio:
             values.update(
@@ -135,6 +135,16 @@ class Runtime:
 
     async def ingest(self, line: str, received_at: float | None = None) -> None:
         sample = self.state.add_line(line)
+        if self.state.pending_cir is not None:
+            window, self.state.pending_cir = self.state.pending_cir, None
+            try:
+                if self.experiments.active:
+                    self.experiments.record_cir(window)
+                else:
+                    self.recorder.record_cir(window)
+            except OSError as error:
+                logger.exception("Recording CIR window failed")
+                self.last_error = f"Recording failed: {error}"
         if sample is None:
             return
         direction = self.direction_of(sample)
@@ -227,6 +237,7 @@ class Runtime:
             "ignored_lines": self.state.ignored_lines,
             "malformed_lines": self.state.malformed_lines,
             "sequence_gaps": self.state.sequence_gaps,
+            "boot_changes": self.state.boot_changes,
             "stalled": self.stalled(),
             "recent_ignored": list(self.state.recent_ignored),
             "recording": self.recorder.active,
@@ -551,6 +562,24 @@ async def set_radio(payload: RadioConfig) -> dict[str, Any]:
     except OSError as error:
         runtime.radio.last_error = f"Radio recording failed: {error}"
         raise HTTPException(status_code=500, detail=runtime.radio.last_error) from error
+
+
+class CirInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    every: int = Field(ge=0, le=10000, strict=True)
+
+
+@app.post("/api/radio/cir")
+async def set_cir(payload: CirInput) -> dict[str, Any]:
+    """Record a raw CIR window every N-th exchange (0 = off). Set it before starting a batch."""
+    if runtime.radio is None:
+        raise HTTPException(status_code=409, detail="CIR windows require the dual-serial hardware source")
+    async with runtime.controls():
+        try:
+            return await runtime.radio.set_cir(payload.every)
+        except ControlError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @app.post("/api/direction/swap")

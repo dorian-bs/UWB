@@ -21,7 +21,7 @@ INCLUDES = [
 ]
 
 
-@pytest.mark.parametrize("fixture", ["control", "radio", "usb", "lifecycle", "log"])
+@pytest.mark.parametrize("fixture", ["control", "radio", "usb", "lifecycle", "log", "telemetry"])
 def test_native_firmware_control(fixture: str) -> None:
     compiler = shutil.which("cc")
     if compiler is None:
@@ -32,6 +32,7 @@ def test_native_firmware_control(fixture: str) -> None:
         "control": [PLATFORM / "qorvo_control.c"],
         "radio": [PLATFORM / "qorvo_radio_control.c"],
         "log": [PLATFORM / "qorvo_log.c"],
+        "telemetry": [PLATFORM / "qorvo_telemetry.c"],
         "usb": [
             PLATFORM / "qorvo_control.c",
             PLATFORM / "qorvo_usb_control.c",

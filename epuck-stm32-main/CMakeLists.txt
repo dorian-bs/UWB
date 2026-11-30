@@ -81,10 +81,26 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ThirdParty/qorvo_dw3/driver/lib/qmath/include
 )
 
+# Firmware build id reported in every control ACK: git revision (+ "-dirty" with uncommitted
+# changes) and the configure time, so two builds of the same dirty tree still differ.
+execute_process(
+    COMMAND git describe --always --dirty --abbrev=8
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    OUTPUT_VARIABLE QORVO_GIT_REV
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+)
+if(NOT QORVO_GIT_REV)
+    set(QORVO_GIT_REV "nogit")
+endif()
+string(TIMESTAMP QORVO_BUILD_TIME "%y%m%d%H%M" UTC)
+set(QORVO_FW_BUILD "${QORVO_GIT_REV}@${QORVO_BUILD_TIME}")
+
 # Add project symbols (macros)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     UWB_BOARD_ID=${UWB_BOARD_ID}
     UWB_BOARD_ROLE_${UWB_BOARD_ROLE}=1
+    QORVO_FW_BUILD=\"${QORVO_FW_BUILD}\"
 )
 
 # Remove wrong libob.a library dependency when using cpp files

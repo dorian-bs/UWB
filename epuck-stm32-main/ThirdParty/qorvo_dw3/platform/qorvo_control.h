@@ -19,6 +19,9 @@ typedef struct {
      * It breaks the fixed sampling cadence so periodic ranging errors do not alias to a tone. */
     uint32_t jitter_ms;
     bool running;
+    /* Filled by the platform hook, never set by the host: identify this boot and firmware image. */
+    uint32_t boot_id;
+    const char *fw_build;
 } qorvo_radio_state_t;
 
 void qorvo_control_init(uint8_t board, bool responder);
@@ -34,6 +37,13 @@ bool qorvo_control_ack_pending(void);
  * {"type":"diag"} line per second. */
 void qorvo_diag_set(uint32_t flags, bool emit);
 const qorvo_radio_state_t *qorvo_control_state(void);
+
+/* Called for every well-formed host command (before it is executed): lets the platform seed the
+ * boot id from something that varies between boots. Weak no-op by default. */
+void qorvo_control_host_activity(void);
+/* Raw CIR window around the first path every N-th exchange on the initiator; 0 = off. Not part of
+ * the radio revision and not persisted (a reboot turns it off). Weak no-op by default. */
+void qorvo_cir_set(uint32_t every);
 
 /* Fixed platform hooks; no radio or transmit work happens in USB callbacks. */
 void qorvo_control_read(qorvo_radio_state_t *state);

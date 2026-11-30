@@ -302,6 +302,11 @@ class BatchRunner:
             self.phase = "idle"
             self._begin_run()
 
+    def record_cir(self, window: dict[str, Any]) -> None:
+        """CIR windows belong to the run being recorded; those between runs are dropped."""
+        if self.active and self.phase == "recording":
+            self.recorder.record_cir(window)
+
     def record_sample(self, sample: dict[str, Any]) -> str | None:
         self.advance()
         if not self.active:

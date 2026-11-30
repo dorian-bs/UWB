@@ -10,12 +10,12 @@ The host ignores lines it cannot parse and counts malformed JSON-like lines. Emi
 `parse_range_line()` in `host/uwb_lab/core.py`.
 
 ```json
-{"type":"range","v":2,"board":1,"peer":2,"seq":42,"time_ms":41000,"raw_m":2.1234,"corrected_m":2.1012,"valid":true,"radio_revision":5,"ipatov_power":123456,"ipatov_f1":1000,"ipatov_f2":2000,"ipatov_f3":3000,"ipatov_fp_index":512,"ipatov_accum_count":128,"cia_diag1":42,"ra_dtu":1000000,"rb_dtu":1100000,"da_dtu":900000,"db_dtu":950000}
+{"type":"range","v":3,"board":1,"peer":2,"seq":42,"time_ms":41000,"raw_m":2.1234,"corrected_m":2.1012,"valid":true,"radio_revision":5,"ipatov_power":123456,"ipatov_f1":1000,"ipatov_f2":2000,"ipatov_f3":3000,"ipatov_fp_index":512,"ipatov_accum_count":128,"cia_diag1":42,"ra_dtu":1000000,"rb_dtu":1100000,"da_dtu":900000,"db_dtu":950000,"pl_fp_index":47301,"pl_accum":459,"pl_power":712,"pl_f1":40001,"pl_f2":44002,"pl_f3":26003,"fn_fp_index":47822,"fn_accum":460,"fn_power":700,"fn_f1":39000,"fn_f2":43000,"fn_f3":25000,"temp_init_cdeg":3412,"temp_resp_cdeg":3560,"boot":"0badf00d"}
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `v` | Schema version. 1 (core fields only) is still accepted; 2 adds the diagnostics |
+| `v` | Schema version. 1 (core fields only) and 2 (adds the diagnostics) are still accepted; 3 adds the responder's data, temperatures and boot id |
 | `board`, `peer` | Initiator and responder IDs |
 | `seq`, `time_ms` | Initiator sequence counter and device time (ms). Each initiator has its own clock/`seq` |
 | `raw_m`, `corrected_m` | Metres. `raw_m` is never overwritten |
@@ -23,6 +23,9 @@ The host ignores lines it cannot parse and counts malformed JSON-like lines. Emi
 | `radio_revision` | uint32 identifying the active radio configuration; resets on boot |
 | `ipatov_*`, `cia_diag1` | DW3000 CIA diagnostics, taken from the ANSWER frame (the only measured frame the initiator receives) |
 | `ra_dtu`, `rb_dtu`, `da_dtu`, `db_dtu` | DS-TWR round-trip (Ra, Rb) and reply (Da, Db) intervals in DTU (optional). `ToF = (Ra·Rb − Da·Db)/(Ra+Rb+Da+Db)` recomputes the range offline |
+| `pl_*`, `fn_*` (v3) | The **responder's** CIA diagnostics of the two frames it received, POLL (`pl_`) and FINAL (`fn_`): `fp_index`, `accum` (= accumulated symbols), `power`, `f1`, `f2`, `f3`, same meaning as the `ipatov_*` fields. Carried back in the REPORT frame. A group is complete or absent (responder on older firmware) |
+| `temp_init_cdeg`, `temp_resp_cdeg` (v3) | DW3000 die temperature of the initiator / responder in centi-degrees C (int16, OTP-calibrated, a few °C absolute accuracy, much better relative). Read at most once per second while the radio is idle; absent when unavailable |
+| `boot` (v3) | 8 hex digits, identifies the emitting board's boot. Mixed from the chip UID and timing noise at the first host command (or the first range record); changes on every reset, never 0 |
 
 The host validates bounded, finite values and adds a UTC timestamp. For v2 it derives (raw fields untouched),
 with `N = ipatov_accum_count`:
@@ -31,7 +34,39 @@ with `N = ipatov_accum_count`:
 - `fp_power_dbm = 10·log10((f1²+f2²+f3²) / N²) − 121.7`
 - `fp_gap_db = rx_power_dbm − fp_power_dbm`. Growing gap = weak direct path (rule of thumb: >6 dB suspicious, >10 dB likely NLOS)
 
-121.7 dB is the manual's constant for 64 MHz PRF, assumed not read; compare values relatively.
+121.7 dB is the manual's constant for 64 MHz PRF, assumed not read; compare values relatively. For v3 the same
+three metrics are derived per responder reception (`pl_rx_power_dbm`, `fn_fp_gap_db`, …) and
+`temp_init_c` / `temp_resp_c` (°C) are added.
+
+### REPORT frame extension (responder → initiator)
+
+The REPORT frame carries the responder's three timestamps (payload bytes 15–29) followed by a 43-byte extension
+(little endian): `[30]` extension version (1), `[31..32]` responder die temperature (int16 centi-degrees C, `0x8000` =
+unavailable), `[33..52]` POLL reception, `[53..72]` FINAL reception, each `fp_index u16, accum_count u16, power u32,
+f1 u32, f2 u32, f3 u32`. The payload is 73 bytes (frame 75 with CRC). **Both boards must run the same firmware**: a
+REPORT of another length is ignored as an unknown frame, so a mixed pair measures nothing. Packing and the range
+record formatter are in `qorvo_telemetry.c` (compiled and tested natively; the host parser is tested against its output).
+
+The responder reads the POLL diagnostics right after it has scheduled the ANSWER (so the delayed TX is unaffected) and
+the FINAL diagnostics before building the REPORT; the temperature is read between the REPORT and the next reception
+(initiator: before each POLL), the only moments the radio is idle.
+
+Lines are up to ~700 bytes, so `QORVO_LOG_LINE_MAX` is 1024 and JSON lines use a static format buffer (the MCU
+stack is 1 KB). At 115200 baud the UART/ESP32 path carries about 14 records/s (was about 25); USB is unaffected.
+
+### CIR window line (optional, initiator)
+
+With `CIR <N>` enabled the initiator also emits, every N-th exchange and right after that exchange's range record:
+
+```json
+{"type":"cir","v":1,"board":1,"seq":42,"time_ms":41000,"boot":"0badf00d","fp_index":47117,"first_tap":728,"n":32,"re":[...],"im":[...]}
+```
+
+`re`/`im` are the raw 24-bit signed Ipatov accumulator samples `first_tap … first_tap+n−1` (the first path of the
+ANSWER frame sits at `fp_index/64 − first_tap`, 8 taps into the window unless clamped). The accumulator is read after
+the FINAL has been scheduled; it is overwritten by the REPORT reception, so this is the only moment. Windows are
+recorded to `cir.ndjson` next to the run's `telemetry.ndjson` (not into it: the analyses read that file as range
+records) and never enter `LabState` samples. **Not yet validated on hardware**, off by default.
 
 Host-added, plot-only fields: `expected_m`, `residual_m`, `rolling_bias_m`, `rolling_std_m`, `direction`,
 sample rate and requested rate. Recordings keep the raw record plus the prior-derived values at record time.
@@ -44,7 +79,8 @@ After `DIAG` is enabled the board prints `{"type":"diag","v":1,...}` once per se
 polls, ISR duty, reply latency, timeouts, `log_drop`/`log_drop_json`, `cdc_drop`/`cdc_drop_json`,
 `uart_skip`/`uart_skip_json`, watchdog counters `wdg_irq`/`wdg_rx`/`wdg_tx`. The host keeps the latest in
 `LabState.last_diag`; diag lines are never samples. `/api/status` also reports `stalled` (connected but no
-range record for 5 s) and `recent_ignored` (last five non-JSON lines).
+range record for 5 s), `recent_ignored` (last five non-JSON lines) and `boot_changes` (a board's `boot` id changed:
+it rebooted; also counted per run in the batch `health_delta`, and runs with a reboot fail the notebook quality gates).
 
 ## USB radio control (host ↔ STM32, protocol v1)
 
@@ -57,13 +93,19 @@ UWB <id> SET <revision> <period_ms> <channel> <preamble> <data_rate> <tx_power> 
 UWB <id> RESUME
 UWB <id> ROLE <TX|RX>
 UWB <id> DIAG <flags 0-15|OFF>
+UWB <id> CIR <every 0-10000|OFF>
 ```
 
 Replies are matched by request ID and include board state; rejections add `error`:
 
 ```json
-{"type":"control","v":1,"id":42,"ok":true,"board":1,"role":"tx","revision":1,"period_ms":200,"channel":9,"preamble":128,"data_rate":6800,"tx_power":2694881440,"running":false}
+{"type":"control","v":1,"id":42,"ok":true,"board":1,"role":"tx","revision":1,"period_ms":200,"channel":9,"preamble":128,"data_rate":6800,"tx_power":2694881440,"running":false,"tx_ant_dly":16369,"rx_ant_dly":16369,"jitter_ms":0,"boot":"0badf00d","fw":"438f7fe2-dirty@2611301524"}
 ```
+
+`boot` is the boot id of the records (same value) and `fw` the firmware build: `git describe --always --dirty`
+plus the configure time `yymmddHHMM` UTC (`CMakeLists.txt`), so two builds of one dirty tree differ. Both are absent on
+older firmware and are stored in every radio snapshot (`radio.ndjson`, batch manifest), so a recording names the
+exact firmware and boot of each board.
 
 | Setting | Values |
 | --- | --- |
@@ -73,6 +115,7 @@ Replies are matched by request ID and include board state; rejections add `error
 | `tx_ant_dly`, `rx_ant_dly` | 0–65535 DTU. Short `SET` forms keep the current delays. GET/ACK reports them; absence = old firmware (calibration apply disabled) |
 | `jitter_ms` | 0–50, `jitter_ms + 10 ≤ period_ms`. TX waits `period_ms ± U(jitter_ms)` before each poll. GET/ACK reports it; absence = old firmware |
 | `ROLE` | Switches a paused board between initiator and responder at runtime |
+| `CIR` | Raw CIR window every N-th exchange on whichever board initiates (0/`OFF` = off). Works while running; not part of the radio revision, not persisted (a reboot turns it off) |
 | `DIAG` | Bit mask, works while running. 0 default; 1 legacy blocking log; 2 legacy SysTick TX scheduling; 4 drop all non-JSON text; 8 print per-exchange narration. Resets counters; not persisted |
 
 Persistence: each successful `SET` is saved to flash sector 11 (magic `UWB2` + checksum; older `UWB1` records
@@ -101,6 +144,7 @@ coordination returns 409.
 | `POST /api/prior` | Apply a revisioned prior |
 | `POST /api/recording/start`, `/stop` | Manual recording |
 | `POST /api/radio` | Apply `sampling_hz`, `channel`, `preamble`, `data_rate`, `tx_power` (+ delays/jitter) to both boards |
+| `POST /api/radio/cir` | `{"every": N}` sends `CIR N` to both boards (0 = off); needs the dual-serial source and no running batch, so switch it on before starting one |
 | `POST /api/direction/swap` | Swap initiator/responder (demo flips a flag) |
 | `POST /api/calibration/start`, `/stop`, `/apply` | Capture, stop, apply a completed capture by ID (no browser-supplied registers) |
 | `POST /api/experiments/start`, `/next`, `/stop` | Batch scheduling; `next` releases a run waiting under `manual_start` |
@@ -123,13 +167,14 @@ It affects subsequent samples only and resets the 20-residual rolling window.
 Everything under `data/sessions/` is git-ignored. Manifests are replaced atomically and marked complete at close.
 
 ```text
-data/sessions/<session-id>/               manifest.json telemetry.ndjson priors.ndjson radio.ndjson
-data/sessions/experiments/<batch-id>/     manifest.json, intervals.ndjson, runs/<session-id>/ (same four files), analyses/<result-id>.json
+data/sessions/<session-id>/               manifest.json telemetry.ndjson priors.ndjson radio.ndjson [cir.ndjson]
+data/sessions/experiments/<batch-id>/     manifest.json, intervals.ndjson, runs/<session-id>/ (same files), analyses/<result-id>.json
 data/sessions/calibrations/<id>.json      intent, input samples, method, parameters, readback, outcome
 ```
 
 - `telemetry.ndjson`: parsed range records plus recorded expected distance/prior revision. Not a lossless debug-byte capture.
-- `radio.ndjson`: radio snapshots and before/applied/failed/cancelled events.
+- `radio.ndjson`: radio snapshots and before/applied/failed/cancelled events, including each board's `boot` and `fw`.
+- `cir.ndjson`: raw CIR windows (only when `CIR` was enabled); the manifest gets `cir_count`. Windows between runs are dropped.
 - `intervals.ndjson`: samples outside a run, tagged with `phase`; excluded from run analysis.
 - Batch manifest: batch settings, prior, TX/RX radio config, per-run state, `direction`, `swaps`,
   `direction_summaries`, `direction_offset_m` (forward − reverse bias). Unfinished batches reopen as `interrupted`.

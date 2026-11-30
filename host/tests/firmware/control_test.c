@@ -27,6 +27,8 @@ void qorvo_control_read(qorvo_radio_state_t *state)
     state->tx_power = hardware.tx_power;
     state->tx_ant_dly = hardware.tx_ant_dly;
     state->rx_ant_dly = hardware.rx_ant_dly;
+    state->boot_id = hardware.boot_id;
+    state->fw_build = hardware.fw_build;
 }
 
 static bool have_saved;
@@ -43,6 +45,10 @@ bool qorvo_settings_save(const qorvo_radio_state_t *state)
     have_saved = true; saves++; saved_state = *state;
     return true;
 }
+static unsigned host_activity;
+static uint32_t cir_every = 99;
+void qorvo_control_host_activity(void) { host_activity++; }
+void qorvo_cir_set(uint32_t every) { cir_every = every; }
 void qorvo_control_pause(void) { pauses++; }
 static int role_calls;
 void qorvo_control_set_role(bool responder) { (void)responder; role_calls++; }
@@ -73,7 +79,7 @@ static void feed(const char *line)
     qorvo_control_process();
 }
 
-static void expect(const char *text) { assert(strstr(ack, text)); }
+static void expect(const char *text) { if (!strstr(ack, text)) fprintf(stderr, "ACK: %s\nWANT: %s\n", ack, text); assert(strstr(ack, text)); }
 
 int main(void)
 {
@@ -306,6 +312,48 @@ int main(void)
     boot_applies = applies;
     qorvo_control_init(1, false);
     assert(applies == boot_applies);
+    /* Identity: the platform fills boot_id and fw_build on read; every ACK reports them. */
+    {
+        static const char build[] = "abc12345-dirty@2611301530";
+        const char *identity = "\"boot\":\"0badf00d\",\"fw\":\"abc12345-dirty@2611301530\"}";
+        unsigned before;
+        hardware.boot_id = 0x0BADF00DU;
+        hardware.fw_build = build;
+        qorvo_control_init(1, false);
+        before = host_activity;
+        feed("UWB 80 GET\n");
+        assert(host_activity == before + 1); /* a well-formed host command seeds the boot id */
+        expect(identity);
+        feed("UWB 81 BOGUS\n");
+        expect("\"error\":\"invalid_command\"");
+        feed("UWB 85 PAUSE\n");
+        feed("UWB 82 SET 1 100 9 128 6800 1\n");
+        expect(identity); /* the identity survives a SET */
+        feed("UWB 83 RESUME\n");
+        hardware.boot_id = 0; /* an image without identity reports an empty one */
+        hardware.fw_build = NULL;
+        feed("UWB 84 GET\n");
+        expect("\"boot\":\"00000000\",\"fw\":\"\"}");
+    }
+
+    /* CIR window rate: runtime-only command, 0 and OFF disable it. */
+    feed("UWB 90 CIR 100\n");
+    expect("\"id\":90,\"ok\":true");
+    assert(cir_every == 100);
+    feed("UWB 91 CIR OFF\n");
+    expect("\"ok\":true");
+    assert(cir_every == 0);
+    feed("UWB 92 CIR 10000\n");
+    assert(cir_every == 10000);
+    feed("UWB 93 CIR 10001\n");
+    expect("\"error\":\"invalid_config\"");
+    assert(cir_every == 10000);
+    feed("UWB 94 CIR x\n");
+    expect("\"error\":\"invalid_config\"");
+    feed("UWB 95 CIR\n");
+    expect("\"error\":\"invalid_command\"");
+    assert(cir_every == 10000);
+
     puts("native control tests passed");
     return 0;
 }

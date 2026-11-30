@@ -6,6 +6,7 @@
 #include "qorvo_control.h"
 #include "qorvo_log.h"
 #include "qorvo_radio_control.h"
+#include "qorvo_telemetry.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -236,33 +237,15 @@ bool qorvo_log_sink_uart(const uint8_t *data, uint16_t len)
     return HAL_UART_Transmit(&huart3, (uint8_t *)data, len, QORVO_LOG_UART_TIMEOUT_MS) == HAL_OK;
 }
 
-static void qorvo_log_printf(const char *fmt, ...)
+/* Text lines are formatted on the stack (it is only 1 KB), so they stay short. JSON lines are
+ * longer and come from the radio interrupt only (range record, CIR window), which never nests,
+ * so they share one static buffer. */
+#define QORVO_TEXT_LINE_MAX 512U
+static char g_json_line[QORVO_LOG_LINE_MAX];
+
+static void qorvo_log_emit(const char *buf, uint16_t len, bool json)
 {
-    char buf[QORVO_LOG_LINE_MAX];
-    va_list ap;
-    uint16_t len;
-    bool json = (fmt[0] == '{');
-    uint32_t flags = g_diag.flags;
-    int written;
-
-    if (!json && ((flags & QORVO_DIAG_MUTE_TEXT) != 0U)) {
-        g_diag.lines_suppressed++;
-        return;
-    }
-
-    va_start(ap, fmt);
-    written = vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-
-    /* A truncated JSON record would be unparseable; count it instead of sending garbage. */
-    if (json && ((written < 0) || ((size_t)written >= sizeof(buf)))) {
-        qorvo_log_stats()->drop_json++;
-        return;
-    }
-
-    len = (uint16_t)strlen(buf);
-
-    if ((flags & QORVO_DIAG_LEGACY_LOG) == 0U) {
+    if ((g_diag.flags & QORVO_DIAG_LEGACY_LOG) == 0U) {
         qorvo_log_enqueue((const uint8_t *)buf, len, json);
         return;
     }
@@ -281,6 +264,26 @@ static void qorvo_log_printf(const char *fmt, ...)
     } else {
         (void)HAL_UART_Transmit(&huart3, (uint8_t *)buf, len, HAL_MAX_DELAY);
     }
+}
+
+static void qorvo_log_printf(const char *fmt, ...)
+{
+    char text[QORVO_TEXT_LINE_MAX];
+    va_list ap;
+    int written;
+
+    if ((g_diag.flags & QORVO_DIAG_MUTE_TEXT) != 0U) {
+        g_diag.lines_suppressed++;
+        return;
+    }
+
+    va_start(ap, fmt);
+    written = vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    if (written < 0) {
+        return;
+    }
+    qorvo_log_emit(text, (uint16_t)strlen(text), false);
 }
 
 /* Per-exchange narration. Everything it says is in the range JSON record, so it is skipped
@@ -739,7 +742,8 @@ void qorvo_rx_timeout_test(void)
 #define QORVO_POLL_PAYLOAD_LEN     15U
 #define QORVO_ANSWER_PAYLOAD_LEN   15U
 #define QORVO_FINAL_PAYLOAD_LEN    25U
-#define QORVO_REPORT_PAYLOAD_LEN   30U
+#define QORVO_REPORT_BASE_LEN      30U /* header (15) + three 5-byte timestamps */
+#define QORVO_REPORT_PAYLOAD_LEN   (QORVO_REPORT_BASE_LEN + QORVO_REPORT_EXT_LEN)
 
 #define QORVO_POLL_FRAME_LEN       (QORVO_POLL_PAYLOAD_LEN + 2U)
 #define QORVO_ANSWER_FRAME_LEN     (QORVO_ANSWER_PAYLOAD_LEN + 2U)
@@ -808,18 +812,92 @@ typedef struct
     double last_distance_m;
     double last_distance_corrected_m;
     uint8_t range_valid;
-    uint32_t last_ipatov_power;
-    uint32_t last_ipatov_f1;
-    uint32_t last_ipatov_f2;
-    uint32_t last_ipatov_f3;
-    uint16_t last_ipatov_fp_index;
-    uint16_t last_ipatov_accum_count;
+    /* CIA diagnostics of the frames this board received in the current exchange: the initiator
+     * keeps the ANSWER, the responder keeps POLL and FINAL and reports them back. */
+    qorvo_rxq_t answer_q;
     uint32_t last_cia_diag1;
+    qorvo_rxq_t poll_q;
+    qorvo_rxq_t final_q;
 
     qorvo_stats_t cal_stats;
 } qorvo_link_ctx_t;
 
 static qorvo_link_ctx_t g_link = {0};
+
+/* ------------------------------------------------------------------------- */
+/* Telemetry extras: boot id, firmware build id, die temperature, CIR window  */
+/* ------------------------------------------------------------------------- */
+
+#ifndef QORVO_FW_BUILD
+#define QORVO_FW_BUILD "unknown"
+#endif
+#define QORVO_TEMP_PERIOD_MS 1000U
+
+static uint32_t g_boot_id; /* 0 until seeded */
+static int16_t g_temp_cdeg = QORVO_TEMP_UNAVAILABLE;
+static uint32_t g_temp_last_ms;
+static bool g_temp_read_once;
+
+/* Identifies this boot in every record. A freshly reset board runs the same code with the same
+ * timing, so the seed waits for something that varies: the first host command, or the first range
+ * record when no host talks to the board. */
+void qorvo_control_host_activity(void)
+{
+    if (g_boot_id == 0U) {
+        g_boot_id = qorvo_boot_id_mix(HAL_GetUIDw0(), HAL_GetUIDw1(), HAL_GetUIDw2(),
+                                      DWT->CYCCNT ^ (HAL_GetTick() << 20) ^ SysTick->VAL);
+    }
+}
+
+/* Die temperature, at most once per QORVO_TEMP_PERIOD_MS. The SAR ADC reconfigures LDO registers,
+ * so call it only while the radio is idle (not receiving, not transmitting). */
+static void qorvo_temp_update(void)
+{
+    uint32_t now = HAL_GetTick();
+    uint16_t raw;
+
+    if (g_temp_read_once && ((now - g_temp_last_ms) < QORVO_TEMP_PERIOD_MS)) {
+        return;
+    }
+    raw = dwt_readtempvbat();
+    g_temp_cdeg = qorvo_celsius_to_cdeg(dwt_convertrawtemperature((uint8_t)(raw >> 8)));
+    g_temp_last_ms = now;
+    g_temp_read_once = true;
+}
+
+/* Raw Ipatov CIR samples around the first path of the ANSWER frame, every N-th exchange
+ * (N = 0: off). Captured on the initiator after the FINAL is scheduled, printed with the range. */
+static struct {
+    uint32_t every;
+    uint32_t counter;
+    bool pending;
+    uint32_t exchange;
+    uint16_t first_tap;
+    uint8_t raw[6U * QORVO_CIR_WINDOW];
+} g_cir;
+
+void qorvo_cir_set(uint32_t every)
+{
+    g_cir.every = every;
+    g_cir.counter = 0U;
+    g_cir.pending = false;
+}
+
+static void qorvo_read_rxq(qorvo_rxq_t *q, uint32_t *cia_diag1)
+{
+    dwt_rxdiag_t diag = {0};
+
+    dwt_readdiagnostics(&diag);
+    q->fp_index = diag.ipatovFpIndex;
+    q->accum_count = diag.ipatovAccumCount;
+    q->power = diag.ipatovPower;
+    q->f1 = diag.ipatovF1;
+    q->f2 = diag.ipatovF2;
+    q->f3 = diag.ipatovF3;
+    if (cia_diag1 != NULL) {
+        *cia_diag1 = diag.ciaDiag1;
+    }
+}
 
 /* Interval before the next poll: the period, plus a uniform random offset of up to +/-jitter_ms. */
 static uint32_t qorvo_next_tx_interval_ms(void)
@@ -849,6 +927,8 @@ void qorvo_control_read(qorvo_radio_state_t *state)
     HAL_NVIC_DisableIRQ(DWM_IRQ_EXTI_IRQn);
     qorvo_radio_read(state);
     if (enabled) HAL_NVIC_EnableIRQ(DWM_IRQ_EXTI_IRQn);
+    state->boot_id = g_boot_id;
+    state->fw_build = QORVO_FW_BUILD;
 }
 
 void qorvo_control_pause(void)
@@ -1131,7 +1211,8 @@ static uint16_t qorvo_build_report_frame(uint8_t *buf,
                                          uint32_t counter,
                                          const uint8_t poll_rx_ts[5],
                                          const uint8_t answer_tx_ts[5],
-                                         const uint8_t final_rx_ts[5])
+                                         const uint8_t final_rx_ts[5],
+                                         const qorvo_report_ext_t *ext)
 {
     uint16_t i;
 
@@ -1153,6 +1234,9 @@ static uint16_t qorvo_build_report_frame(uint8_t *buf,
 
     memcpy(&buf[i], final_rx_ts, 5U);
     i += 5U;
+
+    qorvo_report_ext_pack(&buf[i], ext);
+    i += QORVO_REPORT_EXT_LEN;
 
     return i;
 }
@@ -1301,6 +1385,7 @@ static int32_t qorvo_send_report(uint8_t dst_board_id)
 {
     uint8_t tx_buf[QORVO_MAX_FRAME_LEN];
     uint16_t tx_len;
+    qorvo_report_ext_t ext = {.poll = g_link.poll_q, .fin = g_link.final_q, .temp_cdeg = g_temp_cdeg};
 
     tx_len = qorvo_build_report_frame(tx_buf,
                                       g_link.seq,
@@ -1309,7 +1394,8 @@ static int32_t qorvo_send_report(uint8_t dst_board_id)
                                       g_link.current_exchange_counter,
                                       g_link.poll_rx_ts,
                                       g_link.answer_tx_ts,
-                                      g_link.final_rx_ts);
+                                      g_link.final_rx_ts,
+                                      &ext);
 
     return qorvo_send_frame_immediate(tx_buf,
                                       tx_len,
@@ -1388,7 +1474,8 @@ static double qorvo_apply_range_bias_hook(double raw_distance_m)
 
 static void qorvo_log_ds_twr_result(const uint8_t rep_poll_rx_ts[5],
                                     const uint8_t rep_answer_tx_ts[5],
-                                    const uint8_t rep_final_rx_ts[5])
+                                    const uint8_t rep_final_rx_ts[5],
+                                    const qorvo_report_ext_t *peer)
 {
     uint64_t t1;
     uint64_t t2;
@@ -1452,30 +1539,53 @@ static void qorvo_log_ds_twr_result(const uint8_t rep_poll_rx_ts[5],
         qorvo_trace("  ds_twr.corrected  = %.3f m\r\n", corrected_distance_m);
         /* ra/rb/da/db are the DS-TWR round-trip and reply intervals in DW3000 time units; with them
          * the range can be recomputed offline and the clock offset between the boards estimated. */
-        qorvo_log_printf(
-            "{\"type\":\"range\",\"v\":2,\"board\":%u,\"peer\":%u,\"seq\":%lu,\"time_ms\":%lu,"
-            "\"raw_m\":%.4f,\"corrected_m\":%.4f,\"valid\":true,\"radio_revision\":%lu,"
-            "\"ipatov_power\":%lu,\"ipatov_f1\":%lu,\"ipatov_f2\":%lu,\"ipatov_f3\":%lu,"
-            "\"ipatov_fp_index\":%u,\"ipatov_accum_count\":%u,\"cia_diag1\":%lu,"
-            "\"ra_dtu\":%lu,\"rb_dtu\":%lu,\"da_dtu\":%lu,\"db_dtu\":%lu}\r\n",
-            g_link.board_id,
-            g_link.peer_board_id,
-            (unsigned long)g_link.current_exchange_counter,
-            (unsigned long)HAL_GetTick(),
-            distance_m,
-            corrected_distance_m,
-            (unsigned long)qorvo_control_state()->revision,
-            (unsigned long)g_link.last_ipatov_power,
-            (unsigned long)g_link.last_ipatov_f1,
-            (unsigned long)g_link.last_ipatov_f2,
-            (unsigned long)g_link.last_ipatov_f3,
-            (unsigned int)g_link.last_ipatov_fp_index,
-            (unsigned int)g_link.last_ipatov_accum_count,
-            (unsigned long)g_link.last_cia_diag1,
-            (unsigned long)ra_u64,
-            (unsigned long)rb_u64,
-            (unsigned long)da_u64,
-            (unsigned long)db_u64);
+        qorvo_control_host_activity(); /* seeds the boot id when no host command did */
+        {
+            qorvo_range_record_t rec = {
+                .board = g_link.board_id,
+                .peer = g_link.peer_board_id,
+                .seq = g_link.current_exchange_counter,
+                .time_ms = HAL_GetTick(),
+                .raw_m = distance_m,
+                .corrected_m = corrected_distance_m,
+                .radio_revision = qorvo_control_state()->revision,
+                .answer = g_link.answer_q,
+                .cia_diag1 = g_link.last_cia_diag1,
+                .ra_dtu = (uint32_t)ra_u64,
+                .rb_dtu = (uint32_t)rb_u64,
+                .da_dtu = (uint32_t)da_u64,
+                .db_dtu = (uint32_t)db_u64,
+                .has_peer = (peer != NULL),
+                .temp_init_cdeg = g_temp_cdeg,
+                .temp_resp_cdeg = (peer != NULL) ? peer->temp_cdeg : QORVO_TEMP_UNAVAILABLE,
+                .boot_id = g_boot_id,
+            };
+            int len;
+
+            if (peer != NULL) {
+                rec.poll = peer->poll;
+                rec.fin = peer->fin;
+            }
+            len = qorvo_format_range_json(g_json_line, sizeof(g_json_line), &rec);
+            if (len > 0) {
+                qorvo_log_emit(g_json_line, (uint16_t)len, true);
+            } else {
+                /* A truncated JSON record would be unparseable; count it instead. */
+                qorvo_log_stats()->drop_json++;
+            }
+            if (g_cir.pending && (g_cir.exchange == g_link.current_exchange_counter)) {
+                g_cir.pending = false;
+                len = qorvo_format_cir_json(g_json_line, sizeof(g_json_line), g_link.board_id,
+                                            g_link.current_exchange_counter, HAL_GetTick(), g_boot_id,
+                                            g_link.answer_q.fp_index, g_cir.first_tap, g_cir.raw,
+                                            QORVO_CIR_WINDOW);
+                if (len > 0) {
+                    qorvo_log_emit(g_json_line, (uint16_t)len, true);
+                } else {
+                    qorvo_log_stats()->drop_json++;
+                }
+            }
+        }
 
 #if QORVO_CAL_ANT_DELAY_MODE
         qorvo_stats_add(&g_link.cal_stats, corrected_distance_m);
@@ -1541,6 +1651,7 @@ static void qorvo_cb_tx_done(const dwt_cb_data_t *cb_data)
                      (unsigned long)g_irq_tx_done_count);
 
     if ((g_link.role == QORVO_ROLE_RX) && (g_link.last_tx_msg == QORVO_TXMSG_REPORT)) {
+        qorvo_temp_update(); /* the radio is idle between the REPORT and the next RX */
         qorvo_enter_idle_rx();
     }
 }
@@ -1619,6 +1730,9 @@ static void qorvo_cb_rx_ok(const dwt_cb_data_t *cb_data)
             memcpy(g_link.poll_rx_ts, rx_ts, 5U);
 
             ret = qorvo_send_answer(src_board_id);
+            /* After the delayed ANSWER is scheduled, so the extra SPI reads cannot delay it; the
+             * diagnostics stay valid until the FINAL arrives. */
+            qorvo_read_rxq(&g_link.poll_q, NULL);
             if (ret == DWT_SUCCESS) {
                 qorvo_trace("[ANSWER board %u] ANSWER scheduled to board %u, seq=%u cnt=%lu delay=%u uus\r\n",
                                  g_link.board_id,
@@ -1652,15 +1766,7 @@ static void qorvo_cb_rx_ok(const dwt_cb_data_t *cb_data)
             /* Read the diagnostics of the ANSWER frame, whose RX timestamp is part of the range.
              * The REPORT frame that arrives later carries no timing, so its diagnostics say nothing
              * about the quality of this measurement. */
-            dwt_rxdiag_t diag = {0};
-            dwt_readdiagnostics(&diag);
-            g_link.last_ipatov_power = diag.ipatovPower;
-            g_link.last_ipatov_f1 = diag.ipatovF1;
-            g_link.last_ipatov_f2 = diag.ipatovF2;
-            g_link.last_ipatov_f3 = diag.ipatovF3;
-            g_link.last_ipatov_fp_index = diag.ipatovFpIndex;
-            g_link.last_ipatov_accum_count = diag.ipatovAccumCount;
-            g_link.last_cia_diag1 = diag.ciaDiag1;
+            qorvo_read_rxq(&g_link.answer_q, &g_link.last_cia_diag1);
 
             g_link.peer_board_id = src_board_id;
             memcpy(g_link.answer_rx_ts, rx_ts, 5U);
@@ -1678,6 +1784,16 @@ static void qorvo_cb_rx_ok(const dwt_cb_data_t *cb_data)
                                  g_link.board_id);
                 g_link.state = QORVO_STATE_IDLE;
                 g_link.last_tx_msg = QORVO_TXMSG_NONE;
+            }
+
+            /* After the FINAL is scheduled (its TX time is fixed by hardware), so the SPI read of
+             * the accumulator cannot delay it; the REPORT reception overwrites the CIR later. */
+            if ((ret == DWT_SUCCESS) && (g_cir.every != 0U) && (++g_cir.counter >= g_cir.every)) {
+                g_cir.counter = 0U;
+                g_cir.first_tap = qorvo_cir_window_start(g_link.answer_q.fp_index, DWT_CIR_LEN_IP_PRF64);
+                g_cir.pending = (dwt_readcir_48b(g_cir.raw, DWT_ACC_IDX_IP_M, g_cir.first_tap,
+                                                 QORVO_CIR_WINDOW) == DWT_SUCCESS);
+                g_cir.exchange = g_link.current_exchange_counter;
             }
         }
         return;
@@ -1698,6 +1814,7 @@ static void qorvo_cb_rx_ok(const dwt_cb_data_t *cb_data)
             int32_t ret;
 
             memcpy(g_link.final_rx_ts, rx_ts, 5U);
+            qorvo_read_rxq(&g_link.final_q, NULL);
 
             ret = qorvo_send_report(src_board_id);
             if (ret == DWT_SUCCESS) {
@@ -1754,9 +1871,15 @@ static void qorvo_cb_rx_ok(const dwt_cb_data_t *cb_data)
         if ((g_link.role == QORVO_ROLE_TX) &&
             (g_link.state == QORVO_STATE_WAIT_REPORT) &&
             (counter == g_link.current_exchange_counter)) {
+            qorvo_report_ext_t peer;
+            bool has_peer = qorvo_report_ext_unpack(&rx_buf[QORVO_REPORT_BASE_LEN],
+                                                    (size_t)frame_len - 2U - QORVO_REPORT_BASE_LEN,
+                                                    &peer);
+
             qorvo_log_ds_twr_result(rep_poll_rx_ts,
                                     rep_answer_tx_ts,
-                                    rep_final_rx_ts);
+                                    rep_final_rx_ts,
+                                    has_peer ? &peer : NULL);
 
             g_link.state = QORVO_STATE_IDLE;
             g_link.last_tx_msg = QORVO_TXMSG_NONE;
@@ -2126,6 +2249,7 @@ void qorvo_link_process(void)
 
             dwt_forcetrxoff();
             qorvo_clear_status_events();
+            qorvo_temp_update();
 
             g_diag.polls++;
             g_diag.exch_t0 = DWT->CYCCNT;

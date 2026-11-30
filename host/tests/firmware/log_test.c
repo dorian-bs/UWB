@@ -75,7 +75,7 @@ int main(void)
     for (int i = 0; i < 100; i++) qorvo_log_enqueue((const uint8_t *)text, sizeof(text), false);
     accepted_text = 100 - (int)qorvo_log_stats()->drop;
     assert(qorvo_log_stats()->drop > 0 && qorvo_log_stats()->drop_json == 0);
-    assert(accepted_text * (int)(sizeof(text) + 3) <= 4096 - 1024);
+    assert(accepted_text * (int)(sizeof(text) + 3) <= 8192 - 1024);
     for (int i = 0; i < 4; i++) qorvo_log_enqueue((const uint8_t *)text, sizeof(text), true);
     assert(qorvo_log_stats()->drop_json == 0);
     drain_all(0);

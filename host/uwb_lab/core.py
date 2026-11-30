@@ -112,6 +112,20 @@ V2_DIAGNOSTIC_FIELDS: dict[str, tuple[int, int]] = {
     "cia_diag1": (0, 0xFFFFFFFF),
 }
 
+# v3: CIA diagnostics of the two frames the responder received (POLL "pl_", FINAL "fn_"), carried back
+# in the REPORT frame. A group is present completely or not at all (old responder firmware).
+PEER_FIELDS: dict[str, tuple[int, int]] = {
+    "fp_index": (0, 0xFFFF),
+    "accum": (0, 0xFFFF),
+    "power": (0, 0xFFFFFFFF),
+    "f1": (0, 0xFFFFFFFF),
+    "f2": (0, 0xFFFFFFFF),
+    "f3": (0, 0xFFFFFFFF),
+}
+PEER_PREFIXES = ("pl_", "fn_")
+# Die temperatures in centi-degrees C (initiator, responder); optional, int16.
+TEMPERATURE_FIELDS = ("temp_init_cdeg", "temp_resp_cdeg")
+
 # Optional DS-TWR round-trip/reply intervals in DW3000 time units (Ra, Rb, Da, Db); recorded
 # unchanged so the range and the clock offset can be recomputed offline.
 INTERVAL_FIELDS = ("ra_dtu", "rb_dtu", "da_dtu", "db_dtu")
@@ -120,24 +134,53 @@ INTERVAL_FIELDS = ("ra_dtu", "rb_dtu", "da_dtu", "db_dtu")
 RX_LEVEL_OFFSET_DB = 121.7
 
 
-def derive_diagnostics(sample: dict[str, Any]) -> dict[str, float | None]:
-    """Derive power metrics (dB) from raw v2 diagnostics. Raw fields are left untouched.
-
-    fp_gap_db = RX power - first-path power. A large gap means the first path is weak
-    compared to the total energy, which is the usual multipath / NLOS indicator.
-    """
-    count = sample.get("ipatov_accum_count")
+def _power_metrics(
+    count: int | None, power: int, f1: int, f2: int, f3: int, prefix: str = ""
+) -> dict[str, float | None]:
     if not count:
-        return {"rx_power_dbm": None, "fp_power_dbm": None, "fp_gap_db": None}
+        return {f"{prefix}rx_power_dbm": None, f"{prefix}fp_power_dbm": None, f"{prefix}fp_gap_db": None}
     rx_power = None
     fp_power = None
-    if sample["ipatov_power"] > 0:
-        rx_power = 10 * math.log10(sample["ipatov_power"] * 2**21 / count**2) - RX_LEVEL_OFFSET_DB
-    fp_energy = sample["ipatov_f1"] ** 2 + sample["ipatov_f2"] ** 2 + sample["ipatov_f3"] ** 2
+    if power > 0:
+        rx_power = 10 * math.log10(power * 2**21 / count**2) - RX_LEVEL_OFFSET_DB
+    fp_energy = f1**2 + f2**2 + f3**2
     if fp_energy > 0:
         fp_power = 10 * math.log10(fp_energy / count**2) - RX_LEVEL_OFFSET_DB
     gap = rx_power - fp_power if rx_power is not None and fp_power is not None else None
-    return {"rx_power_dbm": rx_power, "fp_power_dbm": fp_power, "fp_gap_db": gap}
+    return {f"{prefix}rx_power_dbm": rx_power, f"{prefix}fp_power_dbm": fp_power, f"{prefix}fp_gap_db": gap}
+
+
+def derive_diagnostics(sample: dict[str, Any]) -> dict[str, float | None]:
+    """Derive power metrics (dB) from raw v2+ diagnostics. Raw fields are left untouched.
+
+    fp_gap_db = RX power - first-path power. A large gap means the first path is weak
+    compared to the total energy, which is the usual multipath / NLOS indicator. For v3 records the
+    same metrics are derived for the responder's receptions (``pl_`` POLL, ``fn_`` FINAL) and the
+    temperatures are converted to degrees C (``temp_init_c``, ``temp_resp_c``).
+    """
+    derived = _power_metrics(
+        sample.get("ipatov_accum_count"),
+        sample["ipatov_power"],
+        sample["ipatov_f1"],
+        sample["ipatov_f2"],
+        sample["ipatov_f3"],
+    )
+    for prefix in PEER_PREFIXES:
+        if f"{prefix}accum" in sample:
+            derived.update(
+                _power_metrics(
+                    sample[f"{prefix}accum"],
+                    sample[f"{prefix}power"],
+                    sample[f"{prefix}f1"],
+                    sample[f"{prefix}f2"],
+                    sample[f"{prefix}f3"],
+                    prefix,
+                )
+            )
+    for field in TEMPERATURE_FIELDS:
+        if field in sample:
+            derived[field.replace("_cdeg", "_c")] = sample[field] / 100.0
+    return derived
 
 
 def parse_range_line(line: str) -> dict[str, Any] | None:
@@ -151,7 +194,7 @@ def parse_range_line(line: str) -> dict[str, Any] | None:
     if not isinstance(message, dict) or message.get("type") != "range":
         return None
     version = message.get("v")
-    if version not in (1, 2):
+    if version not in (1, 2, 3):
         return None
 
     try:
@@ -173,10 +216,27 @@ def parse_range_line(line: str) -> dict[str, Any] | None:
         return None
     if not 0 <= sample["raw_m"] <= 1000 or not 0 <= sample["corrected_m"] <= 1000:
         return None
-    if sample["v"] == 2:
+    if sample["v"] >= 2:
         try:
             for field, (lower, upper) in V2_DIAGNOSTIC_FIELDS.items():
                 sample[field] = _bounded_int(message[field], field, lower, upper)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+    if sample["v"] >= 3:
+        try:
+            for prefix in PEER_PREFIXES:
+                if any(f"{prefix}{name}" in message for name in PEER_FIELDS):
+                    for name, (lower, upper) in PEER_FIELDS.items():
+                        field = f"{prefix}{name}"
+                        sample[field] = _bounded_int(message[field], field, lower, upper)
+            for field in TEMPERATURE_FIELDS:
+                if field in message:
+                    sample[field] = _bounded_int(message[field], field, -32767, 32767)
+            if "boot" in message:
+                boot = message["boot"]
+                if type(boot) is not str or not re.fullmatch(r"[0-9a-f]{8}", boot):
+                    return None
+                sample["boot"] = boot
         except (KeyError, TypeError, ValueError, OverflowError):
             return None
     if "radio_revision" in message:
@@ -191,6 +251,48 @@ def parse_range_line(line: str) -> dict[str, Any] | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return sample
+
+
+CIR_MAX_SAMPLES = 128
+CIR_SAMPLE_LIMIT = 1 << 23  # 24-bit signed accumulator samples
+
+
+def parse_cir_line(line: str) -> dict[str, Any] | None:
+    """Occasional raw CIR window (Ipatov accumulator around the first path) from the initiator."""
+    line = line.strip()
+    if not line.startswith("{") or len(line) > 4096:
+        return None
+    try:
+        message = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(message, dict) or message.get("type") != "cir" or message.get("v") != 1:
+        return None
+    try:
+        count = _bounded_int(message["n"], "n", 1, CIR_MAX_SAMPLES)
+        window: dict[str, Any] = {
+            "type": "cir",
+            "v": 1,
+            "board": _bounded_int(message["board"], "board", 0, 255),
+            "seq": _bounded_int(message["seq"], "seq", 0, 0xFFFFFFFF),
+            "time_ms": _bounded_int(message["time_ms"], "time_ms", 0, 0xFFFFFFFF),
+            "fp_index": _bounded_int(message["fp_index"], "fp_index", 0, 0xFFFF),
+            "first_tap": _bounded_int(message["first_tap"], "first_tap", 0, 0xFFFF),
+            "host_time": utc_now(),
+        }
+        for part in ("re", "im"):
+            values = message[part]
+            if not isinstance(values, list) or len(values) != count:
+                return None
+            window[part] = [_bounded_int(v, part, -CIR_SAMPLE_LIMIT, CIR_SAMPLE_LIMIT - 1) for v in values]
+        boot = message.get("boot")
+        if boot is not None:
+            if type(boot) is not str or not re.fullmatch(r"[0-9a-f]{8}", boot):
+                return None
+            window["boot"] = boot
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return window
 
 
 def parse_diag_line(line: str) -> dict[str, Any] | None:
@@ -221,9 +323,13 @@ class LabState:
         self.ignored_lines = 0
         self.malformed_lines = 0
         self.sequence_gaps = 0
+        self.boot_changes = 0  # a board's boot id changed: it rebooted, radio revisions restarted
+        self.boots: dict[int, str] = {}
         self.last_sequence: int | None = None
         self.last_board: int | None = None
         self.last_diag: dict[str, Any] | None = None
+        self.pending_cir: dict[str, Any] | None = None  # taken by the runtime, which records it
+        self.cir_windows = 0
         self.recent_ignored: deque[str] = deque(maxlen=5)
         self.last_sample_monotonic: float | None = None
 
@@ -246,6 +352,11 @@ class LabState:
             if diag is not None:
                 self.last_diag = diag
                 return None
+            cir = parse_cir_line(line)
+            if cir is not None:
+                self.pending_cir = cir
+                self.cir_windows += 1
+                return None
             if is_json_like_line(line):
                 self.malformed_lines += 1
             else:
@@ -253,7 +364,7 @@ class LabState:
                 self.recent_ignored.append(line.strip()[:200])
             return None
 
-        if sample["v"] == 2:
+        if sample["v"] >= 2:
             sample.update(derive_diagnostics(sample))
         sequence = sample["seq"]
         # A different initiator numbers its own exchanges, so a swap is not a gap.
@@ -263,6 +374,11 @@ class LabState:
             and (sequence > self.last_sequence + 1)
         ):
             self.sequence_gaps += sequence - self.last_sequence - 1
+        boot = sample.get("boot")
+        if boot is not None:
+            if self.boots.get(sample["board"], boot) != boot:
+                self.boot_changes += 1
+            self.boots[sample["board"]] = boot
         self.last_sequence = sequence
         self.last_board = sample["board"]
         self.total_samples += 1
@@ -302,8 +418,10 @@ class SessionRecorder:
         self.telemetry_file: Any = None
         self.priors_file: Any = None
         self.radio_file: Any = None
+        self.cir_file: Any = None  # opened on the first CIR window: most sessions have none
         self.started_at: str | None = None
         self.sample_count = 0
+        self.cir_count = 0
 
     @property
     def active(self) -> bool:
@@ -336,6 +454,7 @@ class SessionRecorder:
             self.telemetry_file, self.priors_file, self.radio_file = telemetry, priors, radio
             stack.pop_all()
         self.sample_count = 0
+        self.cir_count = 0
         self.session_dir = session_dir
         return session_dir
 
@@ -344,6 +463,15 @@ class SessionRecorder:
             self.telemetry_file.write(json.dumps(sample, separators=(",", ":")) + "\n")
             self.telemetry_file.flush()
             self.sample_count += 1
+
+    def record_cir(self, window: dict[str, Any]) -> None:
+        if self.session_dir is None:
+            return
+        if self.cir_file is None:
+            self.cir_file = (self.session_dir / "cir.ndjson").open("a", encoding="utf-8")
+        self.cir_file.write(json.dumps(window, separators=(",", ":")) + "\n")
+        self.cir_file.flush()
+        self.cir_count += 1
 
     def record_prior(self, prior: Prior) -> None:
         if self.priors_file is not None:
@@ -361,7 +489,7 @@ class SessionRecorder:
         session_dir = self.session_dir
         errors: list[OSError] = []
         try:
-            for stream in (self.telemetry_file, self.priors_file, self.radio_file):
+            for stream in (self.telemetry_file, self.priors_file, self.radio_file, self.cir_file):
                 if stream is not None:
                     try:
                         stream.close()
@@ -374,6 +502,7 @@ class SessionRecorder:
                     "completed": completed and not errors,
                     "ended_at": utc_now(),
                     "sample_count": self.sample_count,
+                    **({"cir_count": self.cir_count} if self.cir_count else {}),
                     "reason": "; ".join(str(error) for error in errors) if errors else reason,
                 }
             )
@@ -385,5 +514,7 @@ class SessionRecorder:
             self.telemetry_file = None
             self.priors_file = None
             self.radio_file = None
+            self.cir_file = None
             self.sample_count = 0
+            self.cir_count = 0
         return session_dir

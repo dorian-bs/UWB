@@ -346,3 +346,118 @@ def test_welch_psd_finds_a_tone_and_binned_stats_cluster_se():
     s = _phase_samples()
     b = ns.binned_stats(s, "fp_phase", bins=8)
     assert len(b) == 8 and b["n"].sum() == len(s)
+
+
+# --------------------------------------------------------------- v3: responder receptions, CIR
+
+
+def _three_reception_samples(seed: int = 0, n: int = 4000) -> pd.DataFrame:
+    """Errors driven by a periodic first-path term on all three receptions, per receiving board."""
+    rng = np.random.default_rng(seed)
+    curves = {1: (0.020, 0.012), 2: (0.010, -0.015)}  # per board: amplitudes of cos / sin at one harmonic
+    frames = []
+    for b in range(4):
+        init, resp = (1, 2) if b % 2 == 0 else (2, 1)
+        ph = {r: rng.random(n) for r in ("answer", "poll", "final")}
+        w = {"answer": 0.5, "poll": 0.346, "final": 0.154}
+        rx_board = {"answer": init, "poll": resp, "final": resp}
+
+        def g(board, p):
+            c, s_ = curves[board]
+            return c * np.cos(2 * np.pi * p) + s_ * np.sin(2 * np.pi * p)
+
+        err = sum(w[r] * g(rx_board[r], ph[r]) for r in ph) + rng.normal(0, 0.004, n)
+        frames.append(
+            pd.DataFrame(
+                {
+                    "batch": f"b{b}",
+                    "board": init,
+                    "peer": resp,
+                    "err_m": err,
+                    "fp_phase": ph["answer"],
+                    "pl_fp_phase": ph["poll"],
+                    "fn_fp_phase": ph["final"],
+                    "w_ans_rx": w["answer"],
+                    "w_poll_rx": w["poll"],
+                    "w_final_rx": w["final"],
+                }
+            )  # fmt: skip
+        )
+    return pd.concat(frames, ignore_index=True)
+
+
+def test_receiver_phase_model_explains_what_the_answer_reception_alone_cannot():
+    s = _three_reception_samples()
+    nm.add_phase_corrected_full(s, k=1, receptions=("answer",), suffix="ans")
+    nm.add_phase_corrected_full(s, k=1, suffix="all")
+    assert s["err_pc_all_m"].std() == pytest.approx(0.004, rel=0.15)  # only the noise is left
+    assert s["err_pc_ans_m"].std() > 1.5 * s["err_pc_all_m"].std()  # the unobserved receptions mattered
+    model = nm.ReceiverPhaseModel(k=1).fit(s)
+    grid = np.linspace(0, 1, 5)
+    expected = 0.020 * np.cos(2 * np.pi * grid) + 0.012 * np.sin(2 * np.pi * grid)
+    assert np.allclose(model.curve(1, grid), expected, atol=0.002)  # recovers board 1's receiver curve
+    # records without responder data (before v3) are skipped, not guessed
+    s.loc[:100, "pl_fp_phase"] = np.nan
+    nm.add_phase_corrected_full(s, k=1, suffix="chk")
+    assert s["err_pc_chk_m"].iloc[:101].isna().all() and s["err_pc_chk_m"].iloc[101:].notna().all()
+
+
+def test_cir_features_separate_a_clean_first_path_from_a_late_strong_tap():
+    n = 32
+    clean = np.zeros(n)
+    clean[10] = 100.0
+    obstructed = np.zeros(n)
+    obstructed[10], obstructed[18] = 20.0, 100.0
+    re = np.stack([clean, obstructed])
+    f = physics.cir_features(re, np.zeros_like(re), fp_index=[(10 + 700) * 64] * 2, first_tap=[700, 700])
+    assert f["fp_rel"].tolist() == [10.0, 10.0]
+    assert f["fp_to_peak"][0] == pytest.approx(1.0) and f["fp_to_peak"][1] == pytest.approx(0.2)
+    assert f["peak_minus_fp"].tolist() == [0.0, 8.0]
+    assert f["late_energy"][1] == pytest.approx(0.0, abs=1e-9)  # the strong tap is the peak itself
+
+
+def test_loader_reads_v3_columns_cir_windows_and_flags_reboots(tmp_path):
+    exp = tmp_path / "experiments"
+    _write_batch(exp, "dddd4444", "v3 batch")
+    run_dir = exp / "dddd4444" / "runs" / "r1"
+    lines = (run_dir / "telemetry.ndjson").read_text().splitlines()
+    out = []
+    for i, line in enumerate(lines[:-1]):  # last line is the "not json" noise
+        rec = json.loads(line)
+        rec.update(
+            pl_fp_index=47_000 + i, pl_accum=459, pl_power=700, pl_f1=3e4, pl_f2=3e4, pl_f3=2e4,
+            fn_fp_index=47_100 + i, fn_accum=459, fn_power=700, fn_f1=3e4, fn_f2=3e4, fn_f3=2e4,
+            temp_init_cdeg=3000, temp_init_c=30.0, temp_resp_c=31.5,
+            boot="aaaaaaaa" if i < 100 else "bbbbbbbb",
+        )  # fmt: skip
+        out.append(json.dumps(rec))
+    (run_dir / "telemetry.ndjson").write_text("\n".join(out) + "\n")
+    window = {"type": "cir", "v": 1, "board": 1, "seq": 5, "time_ms": 1100, "fp_index": 47_300,
+              "first_tap": 732, "n": 4, "re": [1, 2, 3, 4], "im": [0, 0, 0, 0]}  # fmt: skip
+    (run_dir / "cir.ndjson").write_text(json.dumps(window) + "\n")
+
+    ds = data.load(experiments=exp, conditions_csv=tmp_path / "c.csv")
+    s = ds.samples
+    assert s["has_v3"].all() and s["pl_fp_phase"].between(0, 1).all()
+    assert set(s["temp_b1_c"].unique()) == {
+        30.0,
+        31.5,
+    }  # initiator value, then responder value after the swap
+    assert np.allclose(s["w_ans_rx"] + s["w_poll_rx"] + s["w_final_rx"], 1.0)
+    q = data.run_quality(ds, min_samples=50)
+    assert (q["reboots"] == 1).all() and not q["ok"].any()  # boot id changed inside the run
+    cir = data.load_cir(ds)
+    assert len(cir) == 1 and cir["re"].iloc[0] == [1, 2, 3, 4] and cir["err_m"].notna().all()
+
+
+def test_receiver_phase_model_splits_terms_by_reception_and_tests_curve_sharing():
+    s = _three_reception_samples()
+    model = nm.ReceiverPhaseModel(k=1).fit(s)
+    parts = model.terms(s)
+    assert np.allclose(sum(parts.values()), model.phase_term(s))
+    # the responder receptions carry weight 0.346 + 0.154 = 0.5 of the range, the initiator's answer 0.5
+    assert parts["poll"].std() > parts["final"].std() > 0
+    separate = nm.ReceiverPhaseModel(k=1, share=False).fit(s)
+    grid = np.linspace(0, 1, 5)
+    assert np.allclose(separate.curve(1, grid, "answer"), separate.curve(1, grid, "poll"), atol=0.003)
+    assert np.allclose(sum(separate.terms(s).values()), separate.phase_term(s))

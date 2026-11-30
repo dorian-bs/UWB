@@ -75,3 +75,34 @@ def fp_phase(fp_index):
 def fp_tap(fp_index):
     """Integer CIR tap of the detected first path."""
     return np.asarray(fp_index, float) // FP_INDEX_SCALE
+
+
+def cir_features(re, im, fp_index, first_tap) -> dict[str, np.ndarray]:
+    """Shape features of raw CIR windows (N x n arrays, Ipatov accumulator around the first path).
+
+    ``fp_rel`` = first-path position inside the window in taps; the amplitudes are |CIR|. A direct (LOS)
+    path is the strongest and arrives first: ``peak_minus_fp`` ~ 0 and ``fp_to_peak`` ~ 1. Obstruction
+    or multipath puts a stronger later tap behind a weak first path (``peak_minus_fp`` > 0,
+    ``fp_to_peak`` < 1) and more energy late in the window (``late_energy``).
+    """
+    re, im = np.atleast_2d(np.asarray(re, float)), np.atleast_2d(np.asarray(im, float))
+    mag = np.hypot(re, im)
+    n = mag.shape[1]
+    fp_rel = np.asarray(fp_index, float) / FP_INDEX_SCALE - np.asarray(first_tap, float)
+    i0 = np.clip(np.floor(fp_rel).astype(int), 0, n - 1)
+    rows = np.arange(len(mag))
+    peak = mag.argmax(axis=1)
+    energy = mag**2
+    after = np.arange(n)[None, :] > (peak + 3)[:, None]
+    total = energy.sum(axis=1)
+    before = np.arange(n)[None, :] < np.maximum(i0 - 2, 1)[:, None]  # taps well ahead of the first path
+    return {
+        "fp_rel": fp_rel,
+        "peak_tap": peak.astype(float),
+        "peak_amp": mag[rows, peak],
+        "fp_amp": mag[rows, i0],
+        "peak_minus_fp": peak - fp_rel,
+        "fp_to_peak": mag[rows, i0] / np.maximum(mag[rows, peak], 1e-12),
+        "late_energy": np.where(total > 0, (energy * after).sum(axis=1) / np.maximum(total, 1e-12), np.nan),
+        "noise_floor": (mag * before).sum(axis=1) / before.sum(axis=1),
+    }

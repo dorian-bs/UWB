@@ -11,7 +11,7 @@ robot control, learned models on the MCU.
 
 | Term | Meaning |
 | --- | --- |
-| Initiator / responder | Starts an exchange and computes the range / answers. Only the initiator emits range telemetry |
+| Initiator / responder | Starts an exchange and computes the range / answers. Only the initiator emits range telemetry; since record v3 it includes the responder's diagnostics and temperature, carried in the REPORT frame |
 | Direction | `forward` while the board that booted as initiator still initiates, else `reverse` |
 | Raw / corrected range | `raw_m` is the DS-TWR result, never overwritten. `corrected_m` is the firmware's range after its configured correction |
 | Prior | Operator-supplied expected distance (or two positions) with uncertainty and a revision ID. Not ground truth |
@@ -101,14 +101,15 @@ Preferences live in `localStorage` with versioned keys (e.g. `uwb-lab-live-acf-v
 | Path | Purpose |
 | --- | --- |
 | `ThirdParty/qorvo_dw3/platform/qorvo_port.c` | **Main file.** Radio config, DS-TWR state machine (POLL/ANSWER/FINAL/REPORT), range maths, TX scheduling (DWT cycle counter, jitter), antenna delays, IRQ callbacks, link watchdog, diag counters, JSON range output |
-| `…/platform/qorvo_control.c/.h`, `qorvo_usb_control.c` | `UWB <id> …` command parsing and ACKs (parsed in the main loop, not in USB callbacks) |
+| `…/platform/qorvo_telemetry.c/.h` | Pure formatting with no HAL, tested natively: REPORT extension pack/unpack, v3 range record and CIR window JSON, boot-id mixing, temperature conversion |
+| `…/platform/qorvo_control.c/.h`, `qorvo_usb_control.c` | `UWB <id> …` command parsing and ACKs incl. `boot`/`fw` identity and the `CIR` command (parsed in the main loop, not in USB callbacks) |
 | `…/platform/qorvo_radio_control.c/.h` | Radio state struct, preamble/PAC/SFD/PG-delay derivation |
 | `…/platform/qorvo_settings.c` | Persist radio settings in flash sector 11 (0x080E0000, magic + checksum) |
-| `…/platform/qorvo_log.c/.h` | 4 KB log ring drained by the main loop; JSON range lines get priority; USB and UART sinks |
+| `…/platform/qorvo_log.c/.h` | 8 KB log ring (lines up to 1 KB) drained by the main loop; JSON range lines get priority; USB and UART sinks |
 | `…/platform/qorvo_irq.c`, `qorvo_spi.c`, `qorvo_sleep.c`, `qorvo_platform.h` | DW3000 IRQ/SPI/delay glue |
 | `Core/Src/main.c` | CubeMX startup and main loop; project code only inside `USER CODE` blocks |
 | `USB_DEVICE/`, `Drivers/`, `Middlewares/`, `startup_*.s`, `*.ld`, `EPuck_STM32.ioc` | CubeMX/HAL generated |
-| `CMakeLists.txt`, `CMakePresets.json` | Presets `TxDebug` / `RxDebug` choose the *boot* role |
+| `CMakeLists.txt`, `CMakePresets.json` | Presets `TxDebug` / `RxDebug` choose the *boot* role; the firmware build id (`git describe` + configure time) is injected as `QORVO_FW_BUILD` |
 | `scripts/stm32_build.sh`, `stm32_flash.sh`, `stm32_flash_usb_dfu[_both].sh`, `stm32_toolchain_env.sh` | Build/flash helpers |
 
 Behaviour that matters when editing: the DW3000 IRQ is level-high but EXTI is edge-triggered, so
@@ -137,7 +138,8 @@ Run with `make test`. Fully hardware-free.
 | `test_calibration.py` | Capture, evaluation, apply, audit |
 | `test_uwbnoise.py`, `test_loss_probe.py` | Notebook package (loader on a synthetic batch, physics, statistics, phase model, contrasts, schedules), probe summaries |
 | `display.test.cjs`, `experiment_analysis.test.cjs` (run by `test_display.py`) | Browser logic under Node's built-in runner |
-| `test_firmware_control.py` + `firmware/*.c`, `firmware/stubs/` | Compile and run real firmware control/log/radio code natively (skipped without a C compiler) |
+| `test_firmware_control.py` + `firmware/*.c`, `firmware/stubs/` | Compile and run real firmware control/log/radio/telemetry code natively; syntax-check `qorvo_port.c` (skipped without a C compiler) |
+| `test_telemetry_v3.py` | Record v3 parsing and bounds, derived responder metrics, CIR lines and `cir.ndjson`, reboot detection, and lines written by the firmware formatter parsed by the host parser |
 
 `conftest.py` provides a `client` fixture with a fresh `Runtime` in a temp dir and puts `notebooks/` on the import path.
 
@@ -165,7 +167,7 @@ the notebooks import directly (their working directory is `notebooks/`). Install
 | `00_data_inventory` | What was recorded, which factors vary / are confounded, run health (quality gates) |
 | `01_session_explorer` | One batch / run: time series, direction segments, distribution, ACF, PSD, diagnostics over time |
 | `02_noise_anatomy` | Per condition: unit summaries, distribution families, dependence, spectra, Allan deviation, drift and transients, variance components |
-| `03_error_mechanisms` | DS-TWR timing, crystal offset, first-path sub-tap phase curve (cross-validated), phase dynamics, diagnostics, outliers |
+| `03_error_mechanisms` | DS-TWR timing, crystal offset, die temperature (v3), first-path sub-tap phase curve (cross-validated), joint three-reception phase model (v3), phase dynamics, diagnostics, outliers, raw CIR windows |
 | `04_condition_effects` | A/A floor, matched contrasts per factor with cluster tests and Holm, forest plot, confounding check, ad-hoc comparator |
 | `05_response_curves` | Laws along a swept factor: bias(x), σ(x), path loss, phase curve vs x, leave-one-level-out (synthetic dry run when not yet swept) |
 | `06_noise_models` | Leave-one-batch-out scoreboard, calibration, conditional + generative simulators, versioned JSON export |
@@ -173,11 +175,11 @@ the notebooks import directly (their working directory is `notebooks/`). Install
 
 | Module (`notebooks/uwbnoise/`) | Purpose | Key contents |
 | --- | --- | --- |
-| `data.py` | Batches → runs → samples; labels from defaults, `key=value` tags in batch name/notes, and `notebooks/conditions.csv` (seeded, never overwritten); per-run cache in `notebooks/.cache/` (ignored) | `load`, `load_checked`, `load_batches`, `load_samples`, `run_quality`, `varying_factors`, `Dataset.units`, `RIGS` |
-| `physics.py` | DS-TWR constants and per-sample timing | `range_m`, `clock_offset_ppm`, `rx_timestamp_weights`, `fp_phase` |
+| `data.py` | Batches → runs → samples; labels from defaults, `key=value` tags in batch name/notes, and `notebooks/conditions.csv` (seeded, never overwritten); per-run cache in `notebooks/.cache/` (ignored); `UWB_EXPERIMENTS` / `UWB_CONDITIONS_CSV` redirect it to a copy of the data | `load`, `load_checked`, `load_batches`, `load_samples`, `load_cir`, `run_quality`, `varying_factors`, `Dataset.units`, `RIGS` |
+| `physics.py` | DS-TWR constants and per-sample timing, CIR window features | `range_m`, `clock_offset_ppm`, `rx_timestamp_weights`, `fp_phase`, `cir_features` |
 | `stats.py` | Unit-level (cluster) statistics, temporal structure, spectra, distribution families | `cluster_permutation_test`, `compare_datasets`, `variance_components`, `welch_psd`, `binned_stats`, `allan_deviation` |
 | `effects.py` | Conditions, A/A floor, matched contrasts, credibility | `condition_key` (`ABBREV`), `aa_floor`, `contrasts`, `effects_table`, `readjust` |
-| `models.py` | Noise models (harmonic phase terms, diagnostics, batch offset τ), scoreboard, samplers, export | `ParametricModel`, `LookupModel`, `scoreboard`, `out_of_fold`, `add_phase_corrected`, `simulate_from_frames`, `simulate_phase_walk`, `save_model` |
+| `models.py` | Noise models (harmonic phase terms, diagnostics, batch offset τ), scoreboard, samplers, export | `ParametricModel`, `LookupModel`, `ReceiverPhaseModel`, `scoreboard`, `out_of_fold`, `add_phase_corrected`, `add_phase_corrected_full`, `simulate_from_frames`, `simulate_phase_walk`, `save_model` |
 | `plots.py` | Shared matplotlib figures, fixed categorical palette | `timeseries`, `acf_panel`, `psd_panel`, `allan_panel`, `binned_curve`, `forest`, `compare_panel` |
 | `design.py` | Power analysis, randomised block schedules, synthetic dry-run sweeps | `nested_sds`, `mde_grid`, `schedule`, `synthetic_sweep` |
 

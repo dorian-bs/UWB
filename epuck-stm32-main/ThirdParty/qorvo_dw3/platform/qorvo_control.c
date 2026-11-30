@@ -7,7 +7,7 @@
 static qorvo_radio_state_t state;
 static uint8_t board_id;
 static bool rx_role, config_failed;
-static char line[128], response[384];
+static char line[128], response[512];
 static size_t line_len, response_len;
 static bool overflow, bad_ascii, frame_ready;
 
@@ -24,6 +24,9 @@ static bool decimal(const char *word, uint32_t *value)
     *value = n;
     return true;
 }
+
+__attribute__((weak)) void qorvo_control_host_activity(void) {}
+__attribute__((weak)) void qorvo_cir_set(uint32_t every) { (void)every; }
 
 static bool valid(const qorvo_radio_state_t *s)
 {
@@ -44,11 +47,13 @@ static void acknowledge(uint32_t id, const char *error)
         "\"board\":%u,\"role\":\"%s\",\"revision\":%" PRIu32 ","
         "\"period_ms\":%" PRIu32 ",\"channel\":%" PRIu32 ",\"preamble\":%" PRIu32 ","
         "\"data_rate\":%" PRIu32 ",\"tx_power\":%" PRIu32 ",\"running\":%s,"
-        "\"tx_ant_dly\":%" PRIu32 ",\"rx_ant_dly\":%" PRIu32 ",\"jitter_ms\":%" PRIu32 "%s%s%s}\n",
+        "\"tx_ant_dly\":%" PRIu32 ",\"rx_ant_dly\":%" PRIu32 ",\"jitter_ms\":%" PRIu32
+        ",\"boot\":\"%08" PRIx32 "\",\"fw\":\"%s\"%s%s%s}\n",
         id, error ? "false" : "true", board_id, rx_role ? "rx" : "tx",
         state.revision, state.period_ms, state.channel, state.preamble, state.data_rate,
         state.tx_power, state.running ? "true" : "false",
         state.tx_ant_dly, state.rx_ant_dly, state.jitter_ms,
+        state.boot_id, state.fw_build ? state.fw_build : "",
         error ? ",\"error\":\"" : "", error ? error : "", error ? "\"" : "");
     response_len = n > 0 && (size_t)n < sizeof(response) ? (size_t)n : 0;
 }
@@ -69,6 +74,7 @@ static void command(void)
         if (*p) *p++ = '\0';
     }
     if (count >= 2) (void)decimal(words[1], &id);
+    if (count >= 3 && !strcmp(words[0], "UWB")) qorvo_control_host_activity();
     if (overflow) error = "frame_overflow";
     else if (bad_ascii || count < 3 || count > 12 || strcmp(words[0], "UWB") ||
              !decimal(words[1], &id)) error = "invalid_command";
@@ -91,6 +97,11 @@ static void command(void)
             qorvo_control_set_role(responder);
             rx_role = responder;
         }
+    } else if (!strcmp(words[2], "CIR") && count == 4) {
+        uint32_t every = 0;
+        if (!strcmp(words[3], "OFF")) qorvo_cir_set(0);
+        else if (decimal(words[3], &every) && every <= 10000) qorvo_cir_set(every);
+        else error = "invalid_config";
     } else if (!strcmp(words[2], "DIAG") && count == 4) {
         uint32_t flags = 0;
         if (!strcmp(words[3], "OFF")) qorvo_diag_set(0, false);
