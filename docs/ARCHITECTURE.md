@@ -169,7 +169,7 @@ verifies by `GET`, and resumes the responder first. **Direction** is `forward` w
 started as initiator still initiates, otherwise `reverse`. The host tags every sample with `direction`
 from the initiator's `board` id; the range record itself is unchanged. Each initiator has its own clock
 and `seq`, so the host does not count a swap as a sequence gap and the PSD analysis treats every
-direction block of a run as a separate segment. Experiments accept `swaps_per_run` (0 = off; otherwise an odd count of evenly spaced swaps so both directions get equal time, at least 5 s apart; each swap costs a few seconds without samples). Runs store `direction`, `swaps`, `direction_summaries`, `direction_offset_m`
+direction block of a run as a separate segment. Experiments accept `swaps_per_run` (-1 = off; 0 = alternate direction between runs, even runs go the opposite way; otherwise an odd count of evenly spaced swaps so both directions get equal time, at least 5 s apart; each swap costs a few seconds without samples). Runs store `direction`, `swaps`, `direction_summaries`, `direction_offset_m`
 (forward - reverse bias) and statistics analysis adds per-direction bias/std and the offset. The dashboard shows both directions in a symmetric side-by-side table
 (samples, bias, std, RMSE, P95). The analysis setting `split_directions` replaces the pooled
 distribution and spectrum by one result per direction (`direction` field of each result).

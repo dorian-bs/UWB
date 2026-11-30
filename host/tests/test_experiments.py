@@ -272,6 +272,32 @@ def direction_runner(tmp_path):
     return runner, clock, prior, current
 
 
+def test_zero_swaps_alternates_direction_between_runs(tmp_path):
+    import asyncio
+
+    from uwb_lab.experiments import BatchInput
+
+    runner, clock, prior, current = direction_runner(tmp_path)
+    runner.start(
+        BatchInput(duration_s=10, run_count=3, interval_s=0, swaps_per_run=0),
+        source="demo",
+        prior=prior,
+        radio_snapshot=None,
+    )
+    seen = []
+    for seq in range(1, 4):
+        asyncio.run(runner._change_direction())
+        assert runner.phase == "recording"
+        runner.record_sample(sample(seq) | {"direction": current[0]})
+        seen.append(current[0])
+        clock[0] += 10
+        runner.advance()
+        runner.advance()
+    assert seen == ["forward", "reverse", "forward"]
+    saved = runner.load_batch(runner.status()["batch_id"])
+    assert [run["direction"] for run in saved["runs"]] == ["forward", "reverse", "forward"]
+
+
 def test_bidirectional_run_swaps_in_run_and_summarises_each_direction(tmp_path):
     import asyncio
 
@@ -306,7 +332,7 @@ def test_swaps_per_run_must_be_odd_and_leave_five_seconds():
     from uwb_lab.experiments import BatchInput
 
     assert BatchInput(duration_s=60, swaps_per_run=5).swaps_per_run == 5
-    assert BatchInput(duration_s=1, swaps_per_run=0).swaps_per_run == 0
+    assert BatchInput(duration_s=1, swaps_per_run=-1).swaps_per_run == -1
     for swaps, duration in ((2, 60), (7, 20)):
         with pytest.raises(ValidationError):
             BatchInput(duration_s=duration, swaps_per_run=swaps)

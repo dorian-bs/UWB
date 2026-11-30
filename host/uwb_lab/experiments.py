@@ -30,17 +30,18 @@ class BatchInput(BaseModel):
     interval_s: float = Field(default=10, ge=0)
     start_delay_s: float = Field(default=0, ge=0)
     manual_start: bool = False
-    # Swap initiator and responder this many times inside each run, at equal spacing, so every run holds
-    # both directions. 0 means no swaps. The run splits into swaps_per_run + 1 equal segments; an odd swap
-    # count makes that even, so each direction gets the same number of segments (and measurement time).
-    swaps_per_run: int = Field(default=0, ge=0, strict=True)
+    # Direction plan. -1: stay in one direction. 0: alternate direction between runs (the 2nd, 4th, ... run
+    # goes the opposite way to the 1st). Odd n: swap initiator and responder n times inside each run, at
+    # equal spacing, so every run holds both directions. The run splits into n + 1 equal segments; an odd
+    # n makes that even, so each direction gets the same number of segments (and measurement time).
+    swaps_per_run: int = Field(default=-1, ge=-1, strict=True)
 
     @model_validator(mode="after")
     def _check_swaps(self) -> BatchInput:
-        if self.swaps_per_run:
+        if self.swaps_per_run > 0:
             if self.swaps_per_run % 2 == 0:
                 raise ValueError(
-                    "swaps_per_run must be 0 or odd so both directions get equal measurement time"
+                    "swaps_per_run must be -1, 0 or odd so both directions get equal measurement time"
                 )
             if self.duration_s / (self.swaps_per_run + 1) < MIN_SEGMENT_S:
                 raise ValueError(f"swaps_per_run leaves less than {MIN_SEGMENT_S:g} s between swaps")
@@ -48,6 +49,7 @@ class BatchInput(BaseModel):
 
 
 MIN_SEGMENT_S = 5.0  # shortest allowed time between in-run swaps
+OPPOSITE = {"forward": "reverse", "reverse": "forward"}
 FIELDS = ("raw_m", "corrected_m")
 
 
@@ -138,6 +140,7 @@ class BatchRunner:
             "prior": prior.to_dict(),
             "radio": radio_snapshot,
             "started_at": utc_now(),
+            "start_direction": self.direction() if self.direction else None,
             "outcome": "running",
             "error": None,
             "runs": [
@@ -171,6 +174,24 @@ class BatchRunner:
             self.deadline = self.phase_started + config["start_delay_s"]
             self._persist()
         else:
+            self._start_recording()
+
+    def _target_direction(self) -> str | None:
+        assert self.meta is not None
+        start = self.meta.get("start_direction")
+        if start is None or self.meta["config"]["swaps_per_run"] != 0:
+            return None
+        return start if self.index % 2 == 0 else OPPOSITE[start]
+
+    def _start_recording(self) -> None:
+        """Open the run, first switching direction when this run must go the other way."""
+        target = self._target_direction()
+        if target is not None and self.direction is not None and self.direction() != target:
+            self.phase = "swap"
+            self.phase_started = self.clock()
+            self.deadline = float("inf")
+            self._persist()
+        else:
             self._open_run()
 
     def begin_waiting_run(self) -> dict[str, Any]:
@@ -183,7 +204,7 @@ class BatchRunner:
             self.deadline = self.phase_started + self.meta["config"]["start_delay_s"]
             self._persist()
         else:
-            self._open_run()
+            self._start_recording()
         return self.status()
 
     def _open_run(self) -> None:
@@ -253,11 +274,11 @@ class BatchRunner:
         if self.pending_stop is not None:
             self.stop(*self.pending_stop)
             return
-        if self.phase in ("waiting",) or self.clock() < self.deadline:
+        if self.phase in ("waiting", "swap") or self.clock() < self.deadline:
             return
         assert self.meta is not None
         if self.phase == "delay":
-            self._open_run()
+            self._start_recording()
         elif self.phase == "recording":
             if not self.moments["corrected_m"].count:
                 self.stop("failed", "No valid measurements in the run")
@@ -371,27 +392,36 @@ class BatchRunner:
             self.pending_stop = None
 
     async def _change_direction(self) -> None:
-        if self.swap is None or not self.active or self.meta is None or self.phase != "recording":
+        if self.swap is None or not self.active or self.meta is None:
             return
         config = self.meta["config"]
         run = self.meta["runs"][self.index]
-        if run["swaps"] >= config["swaps_per_run"]:
-            return
-        if self.clock() - self.phase_started < (run["swaps"] + 1) * config["duration_s"] / (
-            config["swaps_per_run"] + 1
+        phase = self.phase
+        if phase == "swap":
+            starting = True
+        elif (
+            phase == "recording"
+            and run["swaps"] < config["swaps_per_run"]
+            and self.clock() - self.phase_started
+            >= (run["swaps"] + 1) * config["duration_s"] / (config["swaps_per_run"] + 1)
         ):
+            starting = False
+        else:
             return
         try:
             await self.swap()
         except ControlError as error:
-            if self.active and self.phase == "recording":
+            if self.active and self.phase == phase:
                 self.stop("failed", f"Direction swap failed: {error}")
             return
-        if not self.active or self.phase != "recording":
+        if not self.active or self.phase != phase:
             return
-        run["swaps"] += 1
-        self.segment_started = self.clock()
-        self._persist()
+        if starting:
+            self._open_run()
+        else:
+            run["swaps"] += 1
+            self.segment_started = self.clock()
+            self._persist()
 
     async def supervise(self) -> None:
         while self.active:

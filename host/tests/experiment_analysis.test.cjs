@@ -18,7 +18,7 @@ test("experiment inputs preserve duration, integer repetitions and interval", ()
     name: "LOS", notes: "", duration_s: 10, run_count: 3, interval_s: 2, start_delay_s: 3, manual_start: true,
     swaps_per_run: 3,
   });
-  for (const fields of [{duration_s: ""}, {run_count: "1.5"}, {interval_s: "-1"}, {start_delay_s: "-1"}, {swaps_per_run: "-1"}, {swaps_per_run: "1.5"}]) {
+  for (const fields of [{duration_s: ""}, {run_count: "1.5"}, {interval_s: "-1"}, {start_delay_s: "-1"}, {swaps_per_run: "-2"}, {swaps_per_run: "1.5"}]) {
     assert.throws(() => experimentPayload({name: "", duration_s: "10", run_count: "3", interval_s: "2", start_delay_s: "0", ...fields}));
   }
   assert.equal(experimentLocked({active: true, phase: "interval"}), true);
@@ -30,7 +30,8 @@ test("swap spacing needs an odd swap count and at least 5 s per segment", () => 
   assert.ok(swapSpacing(60, 4).error);
   assert.ok(swapSpacing(20, 7).error);
   assert.ok(swapSpacing(0, 1).error);
-  assert.deepEqual(swapSpacing(60, 0), {off: true});
+  assert.deepEqual(swapSpacing(60, -1), {off: true});
+  assert.ok(swapSpacing(60, 0).message);
 });
 
 test("analysis results must match both selected job and resolved recipe", () => {
@@ -613,7 +614,7 @@ test("autocorrelation high-pass window is validated", () => {
 
 test("experiment panel starts with swaps off without throwing", () => {
   const note = {hidden: false, textContent: "x", classList: {toggle() {}}};
-  const form = {addEventListener() {}, elements: {duration_s: {value: "10"}, swaps_per_run: {value: "0"}}};
+  const form = {addEventListener() {}, elements: {duration_s: {value: "10"}, swaps_per_run: {value: "-1"}}};
   const elements = {"experiment-form": form, "swap-spacing": note};
   const context = {document: {getElementById: (id) => elements[id] ?? {addEventListener() {}, classList: {toggle() {}}}}};
   vm.runInNewContext(
