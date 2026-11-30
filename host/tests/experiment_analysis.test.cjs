@@ -610,3 +610,16 @@ test("autocorrelation high-pass window is validated", () => {
   assert.throws(() => validateAnalysisPreferences({methods:["statistics"], acf_highpass: -1}));
   assert.throws(() => validateAnalysisPreferences({methods:["statistics"], acf_highpass: 1.5}));
 });
+
+test("experiment panel starts with swaps off without throwing", () => {
+  const note = {hidden: false, textContent: "x", classList: {toggle() {}}};
+  const form = {addEventListener() {}, elements: {duration_s: {value: "10"}, swaps_per_run: {value: "0"}}};
+  const elements = {"experiment-form": form, "swap-spacing": note};
+  const context = {document: {getElementById: (id) => elements[id] ?? {addEventListener() {}, classList: {toggle() {}}}}};
+  vm.runInNewContext(
+    `${fs.readFileSync(require.resolve("../uwb_lab/static/experiments.js"), "utf8")}\nstartExperimentPanel({});`,
+    context,
+  );
+  assert.equal(note.hidden, true);
+  assert.equal(note.textContent, "");
+});

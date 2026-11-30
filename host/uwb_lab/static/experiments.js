@@ -63,8 +63,7 @@ function startExperimentPanel({ request, showError, refreshStatus }) {
     const note = byId("swap-spacing");
     const result = swapSpacing(Number(form.elements.duration_s.value), Number(form.elements.swaps_per_run.value));
     note.hidden = Boolean(result.off);
-    note.textContent = result.error ||
-      `Swap every ${result.spacing.toFixed(1)} s`;
+    note.textContent = result.error || (result.off ? "" : `Swap every ${result.spacing.toFixed(1)} s`);
     note.classList.toggle("error", Boolean(result.error));
   }
   form.addEventListener("input", showSwapSpacing);
