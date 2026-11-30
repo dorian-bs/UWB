@@ -9,9 +9,11 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 data/sessions/
+notebooks/.cache/
 docs/superpowers/
 cv.tex
 *.code-workspace
+notebooks/.cache
 
 # macOS
 .DS_Store

@@ -119,6 +119,7 @@ data/loss_probe/                         `make probe-loss` outputs
 | `make verify` | lint + all tests |
 | `make test` / `make lint` / `make fmt` | tests / ruff check / ruff format + autofix |
 | `make demo` / `make replay` | dashboard on synthetic / fixture data |
+| `make notebooks` | re-run the noise-characterisation notebooks (`notebooks/00`–`07`) on the recorded batches |
 | `make probe-loss` | sample-loss matrix over two USB boards (dashboard stopped) |
 | `make build`, `make esp-config`, `make esp-build`, `make esp-flash`, `make stm-flash` | firmware (toolchains/boards needed) |
 
@@ -138,5 +139,6 @@ data/loss_probe/                         `make probe-loss` outputs
 | [docs/CODEMAP.md](docs/CODEMAP.md) | Every part of the repo: purpose, structure, where to change what |
 | [docs/REFERENCE.md](docs/REFERENCE.md) | Telemetry schema, USB control protocol, HTTP API, storage formats |
 | [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md) | Measurement protocol, analysis semantics, radio parameters, validation rules |
+| [docs/NOISE_CAMPAIGN.md](docs/NOISE_CAMPAIGN.md) | Noise findings, planned experiments, recording protocol for the notebooks |
 | [docs/LITERATURE.md](docs/LITERATURE.md) | Bibliography |
 | [CLAUDE.md](CLAUDE.md) | Brief for AI coding agents |

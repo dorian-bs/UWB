@@ -1,11 +1,12 @@
-"""Statistical tools for comparing DS-TWR noise datasets (numpy/scipy only, hardware-free).
+"""Statistics for DS-TWR noise (numpy/scipy only, hardware-free).
 
 Design rule: samples inside a run are autocorrelated and runs inside a batch share a setup, so the
-*independent* unit is the run (and, for session-level claims, the batch). Every test here either
-works on run-level summaries or resamples/permutes whole runs ("cluster" resampling). Never treat
-the ~3000 samples of a batch as independent draws.
+*independent* unit is the run segment (``unit`` column; one direction block of one run) and, for
+session-level claims, the batch. Every test here either works on unit-level summaries or
+resamples/permutes whole units ("cluster" resampling). Never treat the thousands of samples of a
+batch as independent draws.
 
-A "dataset" is a ``list[np.ndarray]``: one array of errors (metres) per run.
+A "dataset" is a ``list[np.ndarray]``: one array of errors (metres) per unit (``Dataset.units()``).
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from scipy import stats
+from scipy import signal, stats
 
 Runs = Sequence[np.ndarray]
 
@@ -80,10 +81,8 @@ def allan_deviation(runs: Runs, taus: Sequence[int]) -> np.ndarray:
     return np.array(out)
 
 
-def run_summary(
-    samples: pd.DataFrame, value: str = "err_m", keys: Sequence[str] = ("batch_id", "run_id")
-) -> pd.DataFrame:
-    """One row per run: location, scale, shape and temporal-dependence summaries."""
+def run_summary(samples: pd.DataFrame, value: str = "err_m", keys: Sequence[str] = ("unit",)) -> pd.DataFrame:
+    """One row per unit (default: run segment): location, scale, shape and temporal-dependence summaries."""
     rows = []
     for key, g in samples.groupby(list(keys), observed=True, sort=False):
         x = g[value].to_numpy(float)
@@ -101,6 +100,7 @@ def run_summary(
                 "p95_abs_dev": np.percentile(np.abs(x - np.median(x)), 95),
                 "lag1": acf(x, 1)[1],
                 "ess": effective_sample_size(x),
+                "ljung_box_p": ljung_box(x)[1],
             }
         )
     return pd.DataFrame(rows)
@@ -454,3 +454,117 @@ def kruskal_runs(values_by_group: dict[str, Sequence[float]]) -> KruskalResult:
     h, p = stats.kruskal(*groups)
     n = sum(len(g) for g in groups)
     return KruskalResult(float(h), float(p), float(h * (n + 1) / (n**2 - 1)))
+
+
+# ------------------------------------------------------------------------------ temporal structure
+
+
+def mean_acf(runs: Runs, nlags: int) -> tuple[np.ndarray, np.ndarray, float]:
+    """Sample-weighted mean ACF over units, its standard error across units, and the white-noise limit.
+
+    The limit ``1.96/sqrt(N)`` uses the total sample count: a mean ACF outside it is not white.
+    """
+    use = [np.asarray(x, float) for x in runs if len(x) > nlags + 1]
+    a = np.array([acf(x, nlags) for x in use])
+    w = np.array([len(x) for x in use], float)
+    m = np.average(a, axis=0, weights=w)
+    se = a.std(axis=0, ddof=1) / np.sqrt(len(a)) if len(a) > 1 else np.full(nlags + 1, np.nan)
+    return m, se, float(1.96 / np.sqrt(w.sum()))
+
+
+def log_taus(max_len: int, n: int = 14) -> list[int]:
+    """Geometric averaging lengths 1..max_len/3 for an Allan deviation."""
+    return sorted({int(round(v)) for v in np.geomspace(1, max(2, max_len // 3), n)})
+
+
+def trend_slopes(samples: pd.DataFrame, value: str = "err_m", time: str = "t_seg_s") -> pd.DataFrame:
+    """Per-unit least-squares slope of ``value`` against time (units/s), for drift and warm-up checks."""
+    rows = []
+    for unit, g in samples.groupby("unit", observed=True, sort=False):
+        if len(g) < 20:
+            continue
+        lr = stats.linregress(g[time], g[value])
+        rows.append(
+            {"unit": unit, "n": len(g), "slope": lr.slope, "slope_se": lr.stderr, "span_s": np.ptp(g[time])}
+        )
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------------------- spectra
+
+
+def welch_psd(runs: Runs, fs: float, nperseg: int = 256) -> dict[str, np.ndarray | float]:
+    """Pooled one-sided Welch PSD (m^2/Hz) over units; windows never cross unit boundaries.
+
+    Each unit is split into Hann windows with 50 % overlap and constant detrend; the PSD is the
+    window-weighted mean. The 95 % band is chi-square with ~1.89 degrees of freedom per window.
+    Units shorter than ``nperseg`` are skipped. Timing is assumed regular (check ``dt_ms``): with
+    jitter the frequency axis is the *mean* rate, which is what aliasing arguments need.
+    """
+    psds, weights = [], []
+    f = None
+    for x in runs:
+        x = np.asarray(x, float)
+        if len(x) < nperseg:
+            continue
+        f, p = signal.welch(x, fs=fs, nperseg=nperseg, detrend="constant")
+        k = 1 + (len(x) - nperseg) // (nperseg // 2)
+        psds.append(p)
+        weights.append(k)
+    if not psds:
+        raise ValueError(f"no unit has {nperseg} samples")
+    w = np.array(weights, float)
+    psd = np.average(np.array(psds), axis=0, weights=w)
+    dof = 1.89 * w.sum()
+    lo, hi = psd * dof / stats.chi2.ppf(0.975, dof), psd * dof / stats.chi2.ppf(0.025, dof)
+    return {"f": f, "psd": psd, "lo": lo, "hi": hi, "windows": int(w.sum())}
+
+
+def tone_metrics(f: np.ndarray, psd: np.ndarray) -> dict[str, float]:
+    """Dominant non-DC tone, its excess over the median floor (dB), and spectral flatness (1 = white)."""
+    i = int(np.argmax(psd[1:])) + 1
+    floor = float(np.median(psd[1:]))
+    return {
+        "peak_hz": float(f[i]),
+        "peak_excess_db": float(10 * np.log10(psd[i] / floor)),
+        "flatness": float(np.exp(np.mean(np.log(psd[1:]))) / np.mean(psd[1:])),
+        "white_level_mm_per_rthz": float(1e3 * np.sqrt(floor)),
+    }
+
+
+# ----------------------------------------------------------------------------- binned relations
+
+
+def binned_stats(
+    samples: pd.DataFrame, x: str, y: str = "err_m", bins: int | Sequence[float] = 16, unit: str = "unit"
+) -> pd.DataFrame:
+    """Mean/std of ``y`` per bin of ``x``, with a *cluster* standard error across units.
+
+    The cluster s.e. is the spread of per-unit bin means divided by sqrt(number of units), so it does
+    not pretend that neighbouring samples are independent.
+    """
+    edges = (
+        np.linspace(samples[x].min(), samples[x].max(), bins + 1)
+        if isinstance(bins, int)
+        else np.asarray(bins)
+    )
+    b = pd.cut(samples[x], edges, include_lowest=True)
+    g = samples.groupby(b, observed=True)[y]
+    out = pd.DataFrame(
+        {"n": g.size(), "mean": g.mean(), "std": g.std(), "p05": g.quantile(0.05), "p95": g.quantile(0.95)}
+    )
+    per_unit = samples.groupby([b, samples[unit]], observed=True)[y].mean().groupby(level=0, observed=True)
+    out["se_cluster"] = per_unit.std() / np.sqrt(per_unit.size())
+    out["x"] = [iv.mid for iv in out.index]
+    return out.reset_index(drop=True)
+
+
+def harmonic_basis(phase: np.ndarray, k: int) -> np.ndarray:
+    """``[cos 2pi j p, sin 2pi j p]`` for j = 1..k (no intercept); ``phase`` is in cycles ([0, 1))."""
+    p = 2 * np.pi * np.asarray(phase, float)
+    return np.column_stack([f(j * p) for j in range(1, k + 1) for f in (np.cos, np.sin)])
+
+
+def variance_explained(y: np.ndarray, fitted: np.ndarray) -> float:
+    """1 - var(y - fitted) / var(y)."""
+    return float(1 - np.var(y - fitted) / np.var(y))

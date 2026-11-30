@@ -28,6 +28,8 @@ pipelines unless asked.
 | `epuck-stm32-main/ThirdParty/qorvo_dw3/platform/qorvo_port.c` | Radio config, DS-TWR state machine, range maths, telemetry output | Main firmware file |
 | `epuck-stm32-main/Core/Src/main.c` | CubeMX-generated; project logic only inside `USER CODE` blocks | Edit carefully |
 | `epuck-esp32-main/main/main.c` | UART↔TCP bridge, Wi-Fi station | Transport only |
+| `notebooks/` | Noise-characterisation notebooks `00`–`07` (parameters + plots only) | Edit freely; re-run with `make notebooks` |
+| `notebooks/uwbnoise/` | Source package of the notebooks: loading, physics, stats, effects, models, design | Edit freely; tests in `host/tests/test_uwbnoise.py` |
 | `scripts/` | Setup, build, flash, run wrappers | Keep thin |
 | `docs/` | Code map, reference, experiments guide | Keep current |
 | `archive/` | Old firmware copies. **Ignored by Git. Never edit or cite.** | — |
@@ -109,6 +111,7 @@ about is safe (it is ignored); removing or renaming one is not.
 | `docs/CODEMAP.md` | You need to know what each module/file does and where to change something |
 | `docs/REFERENCE.md` | You need a schema, the USB control protocol, the HTTP API, or storage formats |
 | `docs/EXPERIMENTS.md` | You are doing analysis, experiment design, or radio-parameter interpretation |
+| `docs/NOISE_CAMPAIGN.md` | You work on the noise notebooks or plan recordings: findings so far, experiments, protocol |
 
 Docs describe the code as it is, with no implementation history. When behaviour changes, update the
 matching doc in the same change.

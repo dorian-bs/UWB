@@ -40,7 +40,7 @@ robot control, learned models on the MCU.
 | `epuck-stm32-main/` | STM32F405 firmware (CubeMX project + Qorvo DW3000 driver) |
 | `epuck-esp32-main/` | ESP32-S3 UART↔TCP bridge (ESP-IDF) |
 | `scripts/` | Thin setup/build/flash/run wrappers |
-| `notebooks/` | Noise-modelling notebooks (need `host[notebook]`) |
+| `notebooks/` | Noise-characterisation notebooks `00`–`07` and their source package `uwbnoise/` (need `host[notebook]`) |
 | `plotting/` | One-off comparison plot scripts for specific recorded batches |
 | `data/` | `fixtures/` (committed), `sessions/` (ignored recordings), `loss_probe/` |
 | `docs/` | This documentation |
@@ -63,11 +63,6 @@ Installed editable into `.venv`; edits apply without reinstall. Entry point `uwb
 | `analysis_jobs.py` | Background analysis | `AnalysisService`: frozen file snapshots + hashes, one worker, one replaceable pending job, saved results (`ANALYSIS_VERSION = "noise-8"`) |
 | `calibration.py` | Antenna-delay assistant | `CalibrationCapture`: dual-USB capture, evaluation, apply, audit files |
 | `loss_probe.py` | Sample-loss investigation CLI (`make probe-loss`) | Drives firmware `DIAG` flags over two USB ports |
-| `noise_data.py` | Notebook loader: batches → pandas, quality gates | `load_batches`, `load_samples`, `build_dataset`, `quality_gates` |
-| `noise_stats.py` | Run-level stats for comparing datasets (cluster permutation/bootstrap, ESS, Allan deviation, family comparison) | numpy/scipy only |
-| `noise_models.py` | Baseline noise models, leave-one-batch-out scoreboard, generative sampler | `LookupModel`, `ParametricModel`, `scoreboard`, `simulate_runs` |
-
-The last three modules serve `notebooks/uwb_noise_modelling.ipynb`, not the dashboard.
 
 ### Data flow
 
@@ -140,11 +135,11 @@ Run with `make test`. Fully hardware-free.
 | `test_experiments.py`, `test_experiment_api.py` | Batch scheduling, directions, persistence, API |
 | `test_analysis.py`, `test_analysis_jobs.py` | Numerics, snapshots/hashes, worker behaviour |
 | `test_calibration.py` | Capture, evaluation, apply, audit |
-| `test_noise_stats.py`, `test_loss_probe.py` | Notebook statistics, probe summaries |
+| `test_uwbnoise.py`, `test_loss_probe.py` | Notebook package (loader on a synthetic batch, physics, statistics, phase model, contrasts, schedules), probe summaries |
 | `display.test.cjs`, `experiment_analysis.test.cjs` (run by `test_display.py`) | Browser logic under Node's built-in runner |
 | `test_firmware_control.py` + `firmware/*.c`, `firmware/stubs/` | Compile and run real firmware control/log/radio code natively (skipped without a C compiler) |
 
-`conftest.py` provides a `client` fixture with a fresh `Runtime` in a temp dir.
+`conftest.py` provides a `client` fixture with a fresh `Runtime` in a temp dir and puts `notebooks/` on the import path.
 
 ## Scripts and build
 
@@ -155,14 +150,38 @@ Run with `make test`. Fully hardware-free.
 | `scripts/run_dashboard.sh` | Wrapper for `uwb-lab`; with no args auto-detects two STM32 ports (`--swap` flips roles) |
 | `scripts/build_firmware.sh` | Builds both STM32 roles and the ESP32 firmware |
 | `scripts/esp32.sh` | Sources ESP-IDF and runs `idf.py` in `epuck-esp32-main/` |
+| `scripts/run_notebooks.py` | `make notebooks`: executes the numbered notebooks in place (outputs saved) |
 | `host/pyproject.toml` | Dependencies, extras `dev` / `notebook`, ruff (line length 110, py311) and pytest config |
 
 ## Analysis notebooks and plots
 
-- `notebooks/uwb_noise_modelling.ipynb`: staged modelling (noise anatomy, A/A floor, factor effects with
-  run-level tests, distribution shape, diagnostics, model scoreboard, generative sampler). Condition
-  labels in `notebooks/conditions.csv`. `uwb_noise_discovery.ipynb` is the earlier exploration.
-  Install with `pip install -e "host[notebook]"`.
+Offline noise characterisation of recorded batches (read-only on data; `data/sessions/experiments/archives/` is
+never read). Notebooks keep only parameters, plots and short glue; the code lives in `notebooks/uwbnoise/`, which
+the notebooks import directly (their working directory is `notebooks/`). Install with
+`pip install -e "host[notebook]"`; `make notebooks` re-runs them all.
+
+| Notebook | Question |
+| --- | --- |
+| `00_data_inventory` | What was recorded, which factors vary / are confounded, run health (quality gates) |
+| `01_session_explorer` | One batch / run: time series, direction segments, distribution, ACF, PSD, diagnostics over time |
+| `02_noise_anatomy` | Per condition: unit summaries, distribution families, dependence, spectra, Allan deviation, drift and transients, variance components |
+| `03_error_mechanisms` | DS-TWR timing, crystal offset, first-path sub-tap phase curve (cross-validated), phase dynamics, diagnostics, outliers |
+| `04_condition_effects` | A/A floor, matched contrasts per factor with cluster tests and Holm, forest plot, confounding check, ad-hoc comparator |
+| `05_response_curves` | Laws along a swept factor: bias(x), σ(x), path loss, phase curve vs x, leave-one-level-out (synthetic dry run when not yet swept) |
+| `06_noise_models` | Leave-one-batch-out scoreboard, calibration, conditional + generative simulators, versioned JSON export |
+| `07_campaign_planning` | Variance structure → power, experiment list → randomised schedules (`notebooks/campaign/*.csv`) |
+
+| Module (`notebooks/uwbnoise/`) | Purpose | Key contents |
+| --- | --- | --- |
+| `data.py` | Batches → runs → samples; labels from defaults, `key=value` tags in batch name/notes, and `notebooks/conditions.csv` (seeded, never overwritten); per-run cache in `notebooks/.cache/` (ignored) | `load`, `load_checked`, `load_batches`, `load_samples`, `run_quality`, `varying_factors`, `Dataset.units`, `RIGS` |
+| `physics.py` | DS-TWR constants and per-sample timing | `range_m`, `clock_offset_ppm`, `rx_timestamp_weights`, `fp_phase` |
+| `stats.py` | Unit-level (cluster) statistics, temporal structure, spectra, distribution families | `cluster_permutation_test`, `compare_datasets`, `variance_components`, `welch_psd`, `binned_stats`, `allan_deviation` |
+| `effects.py` | Conditions, A/A floor, matched contrasts, credibility | `condition_key` (`ABBREV`), `aa_floor`, `contrasts`, `effects_table`, `readjust` |
+| `models.py` | Noise models (harmonic phase terms, diagnostics, batch offset τ), scoreboard, samplers, export | `ParametricModel`, `LookupModel`, `scoreboard`, `out_of_fold`, `add_phase_corrected`, `simulate_from_frames`, `simulate_phase_walk`, `save_model` |
+| `plots.py` | Shared matplotlib figures, fixed categorical palette | `timeseries`, `acf_panel`, `psd_panel`, `allan_panel`, `binned_curve`, `forest`, `compare_panel` |
+| `design.py` | Power analysis, randomised block schedules, synthetic dry-run sweeps | `nested_sds`, `mde_grid`, `schedule`, `synthetic_sweep` |
+
+The data campaign these notebooks are built for is in [NOISE_CAMPAIGN.md](NOISE_CAMPAIGN.md).
 - `plotting/*.py`: scripts that read recorded batches and write PNGs (`noise_vs_distance.py`,
   `compare_base_repeat.py`, `compare_confirmation_toaster.py`). Batch-specific; read-only on data.
 
@@ -172,6 +191,8 @@ Run with `make test`. Fully hardware-free.
 | --- | --- |
 | Add a field to the range record | `qorvo_port.c` (JSON printf) → `core.py` `parse_range_line` → `REFERENCE.md` → fixtures/tests; bump `v` if breaking |
 | Add a derived per-sample value (host-side) | `core.py` (`derive_diagnostics`/`LabState`) → series in `app.js` `SERIES` → test |
+| New experimental factor (offline analysis) | Nothing in code: type `key=value` in the batch notes (or add a column to `notebooks/conditions.csv`); it appears in `data.varying_factors` and notebooks 04/05 |
+| New analysis statistic / model | `notebooks/uwbnoise/stats.py` or `models.py` → `host/tests/test_uwbnoise.py` → call it from a notebook |
 | New radio parameter | `qorvo_radio_control.*`, `qorvo_control.c` (command), `qorvo_settings.c` (persist) → `radio.py` `RadioConfig`/`device_values` → `app.js` + `index.html` → `test_radio.py`, firmware tests |
 | New USB command | `qorvo_control.c` + `qorvo_port.c` → `SerialBoard.command` in `radio.py` → `REFERENCE.md` |
 | New analysis method | `analysis.py` (compute + result shape) → `analysis_jobs.py` (dispatch, bump `ANALYSIS_VERSION`) → `analysis.js` (card) → tests |

@@ -161,5 +161,13 @@ exclusion rules before evaluating and report counts by reason. Flag, never silen
   transition delay, false alarms/min.
 - Past-only inputs for any live prediction; never write predictions into raw telemetry.
 - Candidate models (AR/state space, HMM, GP, change point, trees, temporal NN) are options; justify any step beyond a
-  simple baseline with independent data and residual diagnostics. The modelling notebook (`notebooks/`) implements a
+  simple baseline with independent data and residual diagnostics. `notebooks/06_noise_models.ipynb` implements a
   leave-one-batch-out scoreboard.
+
+## Offline noise characterisation
+
+The numbered notebooks in `notebooks/` (code in `notebooks/uwbnoise/`, map in [CODEMAP.md](CODEMAP.md)) apply these
+rules to recorded batches: the independent unit is one direction segment of one run, tests resample whole units,
+effects must beat the A/A floor of replicate batches, models are scored on held-out batches. Label conditions by
+typing `key=value` tags in the batch notes (e.g. `d=1.5 tx_yaw=90 obstacle=wood mount=3`). Findings so far and the
+planned campaign: [NOISE_CAMPAIGN.md](NOISE_CAMPAIGN.md).

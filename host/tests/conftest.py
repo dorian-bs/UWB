@@ -1,9 +1,16 @@
 from __future__ import annotations
 
 import importlib
+import os
+import sys
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+
+# The notebook source package lives next to the notebooks, not in the host package.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "notebooks"))
+os.environ.setdefault("MPLBACKEND", "Agg")
 
 
 @pytest.fixture

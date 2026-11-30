@@ -1,6 +1,6 @@
 PY := .venv/bin/python
 
-.PHONY: help setup check verify lint fmt test probe-loss demo replay build \
+.PHONY: help setup check verify lint fmt test notebooks probe-loss demo replay build \
         esp-config esp-build esp-flash \
         stm-flash
 
@@ -10,6 +10,7 @@ help:
 	@echo "  make test           Run host tests"
 	@echo "  make lint           Check Python style and common mistakes"
 	@echo "  make fmt            Auto-format and auto-fix Python"
+	@echo "  make notebooks      Re-run every analysis notebook on the recorded data (outputs saved)"
 	@echo "  make demo           Start the dashboard with generated data"
 	@echo "  make replay         Start the dashboard replaying the sample session"
 	@echo "  make check          Check the local development environment"
@@ -29,16 +30,25 @@ check:
 
 verify: lint test
 
+NB_SRC := --config host/pyproject.toml notebooks/uwbnoise
+
 lint:
 	$(PY) -m ruff check host
 	$(PY) -m ruff format --check host
+	$(PY) -m ruff check $(NB_SRC)
+	$(PY) -m ruff format --check $(NB_SRC)
 
 fmt:
 	$(PY) -m ruff format host
 	$(PY) -m ruff check --fix host
+	$(PY) -m ruff format $(NB_SRC)
+	$(PY) -m ruff check --fix $(NB_SRC)
 
 test:
 	$(PY) -m pytest host/tests
+
+notebooks:
+	$(PY) scripts/run_notebooks.py
 
 probe-loss:
 	$(PY) -m uwb_lab.loss_probe

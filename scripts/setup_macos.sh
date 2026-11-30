@@ -54,7 +54,7 @@ if [[ ! -x "${ROOT_DIR}/.venv/bin/python" ]]; then
   "${python_bin}" -m venv "${ROOT_DIR}/.venv"
 fi
 "${ROOT_DIR}/.venv/bin/python" -m pip install --upgrade pip
-"${ROOT_DIR}/.venv/bin/python" -m pip install -e "${ROOT_DIR}/host[dev]"
+"${ROOT_DIR}/.venv/bin/python" -m pip install -e "${ROOT_DIR}/host[dev,notebook]"
 
 if [[ ! -d "${IDF_DIR}/.git" ]]; then
   mkdir -p "$(dirname "${IDF_DIR}")"

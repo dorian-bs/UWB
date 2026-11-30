@@ -1,0 +1,348 @@
+"""Notebook toolkit (notebooks/uwbnoise): statistical tests must be calibrated, not just run."""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+
+pd = pytest.importorskip("pandas")
+pytest.importorskip("matplotlib")
+
+from uwbnoise import data, design, effects, physics  # noqa: E402
+from uwbnoise import models as nm  # noqa: E402
+from uwbnoise import stats as ns  # noqa: E402
+
+
+def ar1_runs(n_runs: int, n: int, phi: float, sigma: float, run_sd: float, seed: int, shift: float = 0.0):
+    """Runs with an AR(1) within-run process plus an independent per-run offset (the cluster effect)."""
+    rng = np.random.default_rng(seed)
+    runs = []
+    for _ in range(n_runs):
+        e = rng.standard_normal(n) * sigma * np.sqrt(1 - phi**2)
+        x = np.empty(n)
+        x[0] = rng.standard_normal() * sigma
+        for i in range(1, n):
+            x[i] = phi * x[i - 1] + e[i]
+        runs.append(x + shift + rng.standard_normal() * run_sd)
+    return runs
+
+
+def test_tags_and_legacy_labels():
+    assert data.parse_tags("E4 d=1.5 tx_yaw=90 obst=wood mount=3, note") == {
+        "true_distance_m": 1.5, "tx_yaw_deg": 90.0, "obstacle": "wood", "mount": 3.0,
+    }  # fmt: skip
+    assert data.legacy_labels("base 1.25 tx + 180d rx + 90d confirmation") == {
+        "tx_yaw_deg": 180.0,
+        "rx_yaw_deg": 90.0,
+    }
+    assert data.legacy_labels("table 6 planche plastique et bois")["obstacle"] == "plastic+wood"
+
+
+def test_effective_sample_size_tracks_autocorrelation():
+    (x,) = ar1_runs(1, 20000, 0.8, 1.0, 0.0, seed=1)
+    # theory: tau = (1+phi)/(1-phi) = 9
+    assert 20000 / 9 * 0.7 < ns.effective_sample_size(x) < 20000 / 9 * 1.4
+    white = np.random.default_rng(2).standard_normal(5000)
+    assert ns.effective_sample_size(white) > 0.8 * 5000
+    assert ns.ljung_box(x)[1] < 1e-6 < 0.01 < ns.ljung_box(white)[1]
+
+
+def test_adjust_pvalues():
+    p = [0.01, 0.04, 0.03]
+    assert np.allclose(ns.adjust_pvalues(p, "holm"), [0.03, 0.06, 0.06])
+    assert np.allclose(ns.adjust_pvalues(p, "bh"), [0.03, 0.04, 0.04])
+
+
+def test_cluster_permutation_is_calibrated_under_null_and_detects_shift():
+    p_null = []
+    for seed in range(30):
+        a = ar1_runs(10, 300, 0.5, 0.01, 0.003, seed=100 + seed)
+        b = ar1_runs(10, 300, 0.5, 0.01, 0.003, seed=200 + seed)
+        p_null.append(ns.cluster_permutation_test(a, b, n_perm=500, shape=False, seed=seed)["p_mean_diff"])
+    assert np.mean(np.array(p_null) < 0.05) < 0.2  # nominal 5%, allow Monte-Carlo slack
+
+    a = ar1_runs(10, 300, 0.5, 0.01, 0.003, seed=1)
+    b = ar1_runs(10, 300, 0.5, 0.01, 0.003, seed=2, shift=0.02)
+    r = ns.compare_datasets(a, b, n_perm=1000, n_boot=1000)
+    assert r["p_mean_diff"] < 0.01 and r["welch_p_mean"] < 0.01
+    lo, hi = r["mean_diff_lo"], r["mean_diff_hi"]
+    assert lo < 0.02 < hi
+
+
+def test_cluster_test_is_stricter_than_naive_pooling_with_run_offsets():
+    # Large run-to-run offsets and no real effect: pooling all samples would claim significance.
+    a = ar1_runs(8, 500, 0.3, 0.005, 0.01, seed=7)
+    b = ar1_runs(8, 500, 0.3, 0.005, 0.01, seed=8)
+    pooled_p = ns.stats.ttest_ind(np.concatenate(b), np.concatenate(a), equal_var=False).pvalue
+    cluster_p = ns.cluster_permutation_test(a, b, n_perm=2000, shape=False)["p_mean_diff"]
+    assert cluster_p > pooled_p
+
+
+def test_scale_and_shape_effects():
+    rng = np.random.default_rng(0)
+    a = [rng.normal(0, 0.01, 400) for _ in range(10)]
+    b = [rng.normal(0, 0.02, 400) for _ in range(10)]
+    r = ns.cluster_permutation_test(a, b, n_perm=500)
+    assert r["p_log_std_ratio"] < 0.01 and abs(r["log_std_ratio"] - np.log(2)) < 0.1
+    heavy = [rng.standard_t(3, 400) * 0.01 for _ in range(10)]
+    same_scale = [rng.normal(0, 0.01, 400) for _ in range(10)]
+    assert ns.cluster_permutation_test(same_scale, heavy, n_perm=300)["p_shape_ks"] < 0.05
+
+
+def test_variance_components_recovers_batch_effect():
+    rng = np.random.default_rng(3)
+    batches = {}
+    for i in range(6):
+        offset = rng.normal(0, 0.01)
+        batches[f"b{i}"] = [offset + rng.normal(0, 0.003) + rng.normal(0, 0.01, 300) for _ in range(10)]
+    vc = ns.variance_components(batches)
+    assert 0.005 < vc["sd_between_batch_m"] < 0.02
+    assert vc["within_run"] == pytest.approx(0.01**2, rel=0.2)
+
+
+def test_minimum_detectable_difference_roundtrip():
+    delta = ns.minimum_detectable_difference(0.01, 10, 10)
+    assert ns.units_needed(delta, 0.01) in (10, 11)
+
+
+def test_family_comparison_prefers_heavy_tails_for_student_t_data():
+    x = np.random.default_rng(0).standard_t(3, 6000) * 0.01
+    table = ns.compare_families(x)
+    assert table.loc[0, "family"] in {"student_t", "laplace", "gmm2"}
+    assert table.set_index("family").loc["normal", "d_aic"] > 50
+
+
+def synthetic_samples() -> pd.DataFrame:
+    rng = np.random.default_rng(0)
+    rows = []
+    for b, (d, rot) in enumerate(
+        [(0.3, 0), (0.5, 0), (0.8, 0), (1.2, 0), (0.3, 90), (0.8, 90), (1.2, 90)] * 2
+    ):
+        n = 400
+        err = 0.05 * (rot == 90) + 0.01 * d + rng.standard_t(5, n) * 0.005 * (1 + d)
+        rows.append(pd.DataFrame({"batch_id": f"b{b}", "distance_m": d, "rot": str(rot), "err_m": err}))
+    return pd.concat(rows, ignore_index=True)
+
+
+def test_scoreboard_rewards_models_that_know_the_conditions():
+    samples = synthetic_samples()
+    summary, per_batch = nm.scoreboard(
+        {
+            "global": lambda: nm.LookupModel(),
+            "parametric": lambda: nm.ParametricModel(categorical=["rot"], numeric=["distance_m"]),
+        },
+        samples,
+        group="batch_id",
+    )
+    assert summary.index[0] == "parametric"
+    assert summary.loc["parametric", "mean_ll"] > summary.loc["global", "mean_ll"] + 0.5
+    assert 0.8 < summary.loc["parametric", "cover90"] < 0.97
+    assert set(per_batch["model"]) == {"global", "parametric"}
+
+
+def test_simulated_runs_keep_marginal_and_autocorrelation():
+    samples = synthetic_samples()
+    model = nm.ParametricModel(categorical=["rot"]).fit(samples)
+    runs = nm.simulate_runs(model, {"distance_m": 0.8, "rot": "90"}, n_runs=4, n_samples=3000, phi=0.6)
+    loc, scale = model.predict(pd.DataFrame([{"distance_m": 0.8, "rot": "90", "err_m": 0}]))  # tau == 0 here
+    pooled = np.concatenate(runs)
+    assert pooled.mean() == pytest.approx(loc[0], abs=0.002)
+    assert pooled.std() == pytest.approx(scale[0] * model.law.std(), rel=0.15)
+    assert nm.estimate_phi(runs) == pytest.approx(0.6, abs=0.1)
+
+
+def test_batch_effect_splits_between_and_within_batch_spread():
+    rng = np.random.default_rng(5)
+    frames = []
+    for b in range(
+        12
+    ):  # same condition, each batch has an unexplained offset (sd 20 mm), within-batch sd 5 mm
+        offset = rng.normal(0, 0.02)
+        frames.append(
+            pd.DataFrame(
+                {"batch_id": f"b{b}", "distance_m": 0.5, "err_m": offset + rng.normal(0, 0.005, 500)}
+            )
+        )
+    samples = pd.concat(frames, ignore_index=True)
+    model = nm.LookupModel(heavy_tail=False, batch_col="batch_id").fit(samples)
+    loc, scale = model.predict(samples.iloc[:1])
+    _, within = model._predict(samples.iloc[:1])
+    assert model.tau == pytest.approx(0.02, rel=0.5)
+    assert within[0] == pytest.approx(0.005, rel=0.1)
+    assert scale[0] == pytest.approx(np.hypot(model.tau, 0.005), rel=0.01)
+    batch_means = [
+        np.concatenate(nm.simulate_runs(model, {"distance_m": 0.5}, 5, 50, seed=k, batch_effect=True)).mean()
+        for k in range(30)
+    ]
+    assert np.std(batch_means) == pytest.approx(
+        model.tau, rel=0.5
+    )  # each simulated batch gets its own offset
+
+
+# ------------------------------------------------------------------------------- data loading
+
+
+def _write_batch(root, batch_id: str, name: str, notes: str = "", distance: float = 1.0, n: int = 120):
+    """A tiny recorded batch: one completed run whose second half is the reverse direction."""
+    folder = root / batch_id
+    run_dir = folder / "runs" / "r1"
+    run_dir.mkdir(parents=True)
+    state = {
+        "period_ms": 25,
+        "channel": 9,
+        "preamble": 512,
+        "data_rate": 6800,
+        "tx_power": 0x85858585,
+        "jitter_ms": 3,
+    }
+    manifest = {
+        "batch_id": batch_id,
+        "config": {"name": name, "notes": notes, "duration_s": 3.0, "run_count": 1, "swaps_per_run": 1},
+        "prior": {"expected_distance_m": distance, "uncertainty_m": 0.001},
+        "radio": {"boards": {"tx": {"state": {"board": 1, **state, "tx_ant_dly": 16369}},
+                             "rx": {"state": {"board": 2, **state, "tx_ant_dly": 16407}}}},
+        "started_at": "2026-12-01T10:00:00+00:00",
+        "outcome": "completed",
+        "runs": [{"run_id": "run-0001", "state": "completed", "session": "runs/r1", "direction": "forward",
+                  "started_at": "2026-12-01T10:00:00+00:00", "duration_s": 3.0, "sample_yield_pct": 99.0,
+                  "health_delta": {"sequence_gaps": 0}}],
+    }  # fmt: skip
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+    lines = []
+    ra, da = 83_190_000, 83_189_700
+    for i in range(n):
+        fwd = i < n // 2
+        rb, db = 186_640_000 + i, 186_639_000
+        raw = round(float(physics.range_m(ra, rb, da, db)), 4)
+        lines.append(json.dumps({
+            "type": "range", "v": 2, "board": 1 if fwd else 2, "peer": 2 if fwd else 1, "seq": i,
+            "time_ms": (1000 if fwd else 900_000) + 25 * i,
+            "host_time": f"2026-12-01T10:00:{i * 0.025:06.3f}+00:00",
+            "raw_m": raw, "corrected_m": raw, "valid": True, "direction": "forward" if fwd else "reverse",
+            "ipatov_fp_index": 47_300 + (i * 7) % 64, "ra_dtu": ra, "rb_dtu": rb, "da_dtu": da, "db_dtu": db,
+            "rx_power_dbm": -83.0, "fp_power_dbm": -78.5, "fp_gap_db": -4.5,
+        }))  # fmt: skip
+    (run_dir / "telemetry.ndjson").write_text("\n".join(lines) + "\nnot json\n")
+
+
+def test_loader_resolves_labels_segments_and_derived_columns(tmp_path):
+    exp = tmp_path / "experiments"
+    _write_batch(exp, "aaaa1111", "E4 sweep", notes="d=1.5 tx_yaw=90 mount=2")
+    _write_batch(exp, "bbbb2222", "plain batch")
+    (exp / "archives" / "cccc3333").mkdir(parents=True)  # archived batches are never read
+    csv = tmp_path / "conditions.csv"
+
+    b = data.load_batches(exp, csv)
+    assert list(b.batch_id) == ["aaaa1111", "bbbb2222"]
+    first = b.set_index("batch_id").loc["aaaa1111"]
+    assert (
+        first.distance_m == 1.5 and first.tx_yaw_deg == 90 and first["mount"] == 2 and first.tx_power_db == -6
+    )
+    assert first.rig == "rig2" and first.swap_mode == "in-run x1"
+    assert csv.exists()
+
+    # the CSV wins over tags and is never overwritten by a later load
+    edited = pd.read_csv(csv)
+    edited.loc[edited.batch_id == "bbbb2222", "obstacle"] = "wood"
+    edited.to_csv(csv, index=False)
+    b = data.load_batches(exp, csv)
+    assert b.set_index("batch_id").loc["bbbb2222", "obstacle"] == "wood"
+
+    ds = data.load(experiments=exp, conditions_csv=csv)
+    s = ds.samples
+    assert len(s) == 240 and s["unit"].nunique() == 4  # 2 batches × 2 direction segments
+    assert set(s.loc[s.direction == "reverse", "segment"]) == {1}
+    assert s["t_s"].max() < 3.1  # host time, not the other board's device clock
+    assert np.allclose(s["range_full_m"], s["raw_m"], atol=5.1e-5)
+    assert np.allclose(
+        s.loc[s.batch_id == "aaaa1111", "err_m"], s.loc[s.batch_id == "aaaa1111", "raw_m"] - 1.5
+    )
+    assert "mount" in s and s["fp_phase"].between(0, 1).all()
+    q = data.run_quality(ds, min_samples=100)
+    assert q["ok"].all() and (q["missing"] == 0).all()
+
+
+# ------------------------------------------------------------------------------------ physics
+
+
+def test_dstwr_physics():
+    ra, rb, da, db = 83_190_000.0, 186_640_000.0, 83_189_000.0, 186_639_000.0
+    w = physics.rx_timestamp_weights(ra, rb, da, db)
+    assert sum(float(v) for v in w.values()) == pytest.approx(1.0)
+    assert float(w["w_answer_rx"]) == pytest.approx(0.5, abs=0.01)
+    # initiator clock 2 ppm fast: both of its intervals read 2 ppm longer
+    k = 1 + 2e-6
+    assert float(physics.clock_offset_ppm(ra * k, rb, da, db * k)) == pytest.approx(2.0, abs=0.05)
+    assert float(physics.fp_phase(47_360 + 16)) == 0.25 and float(physics.fp_tap(47_360 + 16)) == 740
+
+
+# ------------------------------------------------------------------------- phase model / samplers
+
+
+def _phase_samples(seed: int = 0, n: int = 3000) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    frames = []
+    for b in range(4):
+        ph = rng.random(n)
+        err = 0.015 * np.cos(2 * np.pi * ph) + 0.01 * np.sin(4 * np.pi * ph) + rng.normal(0, 0.01, n)
+        frames.append(
+            pd.DataFrame({"batch": f"b{b}", "unit": f"b{b}/u", "fp_phase": ph, "err_m": err, "init": "b1"})
+        )
+    return pd.concat(frames, ignore_index=True)
+
+
+def test_harmonic_model_recovers_curve_and_cross_fits():
+    s = _phase_samples()
+    m = nm.ParametricModel(numeric=[], harmonics={"fp_phase": 2}, harmonics_by="init", heavy_tail=False).fit(
+        s
+    )
+    truth = 0.015 * np.cos(2 * np.pi * s.fp_phase) + 0.01 * np.sin(4 * np.pi * s.fp_phase)
+    assert np.std(m.harmonic_part(s) - truth) < 1e-3
+    nm.add_phase_corrected(s, k=2, by=["init"])
+    assert s["err_pc_m"].std() == pytest.approx(0.01, rel=0.1)
+    assert json.dumps(m.to_dict())  # exportable
+
+
+def test_diagnostic_clipping_keeps_scale_finite():
+    s = _phase_samples().assign(gap=lambda d: np.random.default_rng(1).normal(-4.5, 0.2, len(d)))
+    m = nm.ParametricModel(numeric=[], diag=["gap"], diag_in_scale=True, heavy_tail=False).fit(s)
+    _, scale = m.predict(pd.DataFrame({"gap": [-4.5, -60.0], "err_m": 0.0}))
+    assert scale[1] < 10 * scale[0]
+
+
+def test_phase_walk_reproduces_regular_steps():
+    inc = np.full(500, 0.3)
+    walk = nm.simulate_phase_walk(inc, 100, seed=0)
+    assert np.allclose(np.mod(np.diff(walk), 1.0), 0.3)
+
+
+# ------------------------------------------------------------------------------- effects/design
+
+
+def test_contrasts_only_pair_matched_conditions():
+    conds = ["jit=0|dir=forward", "jit=3|dir=forward", "jit=3|dir=reverse"]
+    assert effects.contrasts(conds, "jitter_ms") == [("jit=0|dir=forward", "jit=3|dir=forward")]
+    assert effects.contrasts(conds, "direction") == [("jit=3|dir=forward", "jit=3|dir=reverse")]
+    sweep = ["d=0.5|dir=forward", "d=2|dir=forward", "d=1|dir=forward"]
+    assert effects.contrasts(sweep, "distance_m") == [(sweep[0], sweep[2]), (sweep[2], sweep[1])]
+
+
+def test_schedule_blocks_reference_and_tags():
+    sch = design.schedule([{"d": 0.5}, {"d": 1.0}, {"d": 2.0, "tx_power_db": -9}], 2, reference={"d": 1.0},
+                          fixed={"rig": "rig2"})  # fmt: skip
+    assert len(sch) == 6 and (sch.groupby("block").role.first() == "reference").all()
+    assert "tx_power_db" not in " ".join(sch.notes) and all("rig=rig2" in n for n in sch.notes)
+    assert design.mde(0.001, 0.001, 6, 5) < design.mde(0.001, 0.001, 2, 5)
+
+
+def test_welch_psd_finds_a_tone_and_binned_stats_cluster_se():
+    rng = np.random.default_rng(0)
+    t = np.arange(4000) / 40.0
+    runs = [0.01 * np.sin(2 * np.pi * 7.0 * t) + rng.normal(0, 0.01, len(t)) for _ in range(3)]
+    p = ns.welch_psd(runs, 40.0, 256)
+    assert ns.tone_metrics(p["f"], p["psd"])["peak_hz"] == pytest.approx(7.0, abs=0.2)
+    s = _phase_samples()
+    b = ns.binned_stats(s, "fp_phase", bins=8)
+    assert len(b) == 8 and b["n"].sum() == len(s)

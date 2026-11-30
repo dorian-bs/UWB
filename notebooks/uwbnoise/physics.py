@@ -1,0 +1,77 @@
+"""DW3000 / DS-TWR constants and per-sample timing quantities derived from the v2 telemetry.
+
+Every v2 range record carries the four DS-TWR intervals in DW3000 time units (DTU, ~15.65 ps):
+
+``ra`` = initiator round  (poll TX -> answer RX, initiator clock)
+``db`` = initiator reply  (answer RX -> final TX, initiator clock)
+``da`` = responder reply  (poll RX -> answer TX, responder clock)
+``rb`` = responder round  (answer TX -> final RX, responder clock)
+
+From them the range can be recomputed without the 0.1 mm print rounding, the crystal offset
+between the boards measured, and the sensitivity of the range to each RX timestamp derived.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+C_AIR_M_S = 299_702_547.0  # same constant as the firmware (qorvo_port.c)
+DTU_S = 1.0 / (499.2e6 * 128)  # one DW3000 time unit
+CIR_TAP_S = 1.0 / (2 * 499.2e6)  # one accumulator (CIR) sample, ~1.0016 ns
+CIR_TAP_M = CIR_TAP_S * C_AIR_M_S  # ~0.300 m of *path*; a timestamp error t costs c*t*w of range
+FP_INDEX_SCALE = 64  # ipatov_fp_index is fixed point 10.6: integer tap + 6 fractional bits
+
+# Nominal relative TX power of the dashboard presets (docs/EXPERIMENTS.md), not calibrated dBm.
+TX_POWER_DB = {
+    "0xfefefefe": 0.0,
+    "0x9e9e9e9e": -3.0,
+    "0x85858585": -6.0,
+    "0x4a4a4a4a": -9.0,
+    "0x3d3d3d3d": -12.0,
+    "0x48484848": -15.0,
+    "0x30303030": -18.0,
+}
+
+
+def tof_dtu(ra, rb, da, db):
+    """Asymmetric DS-TWR time of flight, exactly as the firmware computes it (DTU)."""
+    ra, rb, da, db = (np.asarray(v, float) for v in (ra, rb, da, db))
+    return (ra * rb - da * db) / (ra + rb + da + db)
+
+
+def range_m(ra, rb, da, db):
+    """Full-precision range in metres (the telemetry ``raw_m`` is the same value rounded to 0.1 mm)."""
+    return tof_dtu(ra, rb, da, db) * DTU_S * C_AIR_M_S
+
+
+def clock_offset_ppm(ra, rb, da, db):
+    """Initiator crystal frequency relative to the responder, in ppm.
+
+    ``ra + db`` (poll TX -> final TX) and ``da + rb`` (poll RX -> final RX) span the same physical
+    interval, measured by the two clocks.
+    """
+    ra, rb, da, db = (np.asarray(v, float) for v in (ra, rb, da, db))
+    return ((ra + db) / (da + rb) - 1.0) * 1e6
+
+
+def rx_timestamp_weights(ra, rb, da, db) -> dict[str, np.ndarray]:
+    """Sensitivity of the ToF to an error on each RX timestamp (dimensionless, they sum to 1).
+
+    ``w_answer_rx`` is the initiator's answer RX (the frame whose diagnostics are logged);
+    ``w_poll_rx`` and ``w_final_rx`` are the responder's two receptions, whose first-path data is not
+    logged. A timestamp error ``dt`` on reception k moves the range by ``C * w_k * dt``.
+    """
+    ra, rb, da, db = (np.asarray(v, float) for v in (ra, rb, da, db))
+    s = ra + rb + da + db
+    t = (ra * rb - da * db) / s
+    return {"w_answer_rx": (rb + da) / s, "w_poll_rx": db / s + t / s, "w_final_rx": ra / s - t / s}
+
+
+def fp_phase(fp_index):
+    """Sub-tap position of the detected first path in [0, 1): the fractional part of ``ipatov_fp_index``."""
+    return (np.asarray(fp_index, float) % FP_INDEX_SCALE) / FP_INDEX_SCALE
+
+
+def fp_tap(fp_index):
+    """Integer CIR tap of the detected first path."""
+    return np.asarray(fp_index, float) // FP_INDEX_SCALE
