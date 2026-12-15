@@ -14,8 +14,8 @@ Six completed batches × 10 runs × 60 s at 1.000 m, channel 9, preamble 512, 6.
 | # | Finding | Notebook | Strength / caveat |
 | --- | --- | --- | --- |
 | 1 | σ ≈ 22–23 mm (single direction), 20 mm in 15 s swap segments; near-Gaussian, mild positive skew (0.1–0.6), no heavy tails, no sample beyond 8 MAD-σ | 02 §1–2 | Robust |
-| 2 | **First-path sub-tap phase** (`fp_phase`, fractional part of `ipatov_fp_index`) drives a deterministic error: bias swings ≈ ±20 mm over one CIR tap, σ varies 10–25 mm with it. Three harmonics per curve suffice. Cross-validated by batch it removes 37–38 % of the variance of no-swap runs (28 % over all batches) | 03 §3 | Robust in-session; curve identical across replicates (39–43 mm peak-to-peak) |
-| 3 | The phase curve is **smaller in swap batches** (23 mm board 1, 16 mm board 2) than in no-swap batches (40 mm). Not explained yet; candidates: thermal/clock transient after swaps, interaction with the responder's own phase | 03 §3.3–3.4 | Open question (E3, E5) |
+| 2 | **First-path sub-tap phase** (`fp_phase`, fractional part of `ipatov_fp_index`) drives a deterministic error: bias swings ≈ ±20 mm over one CIR tap, σ varies 10–25 mm with it. Three harmonics per curve suffice. Cross-validated by batch it removes 37–38 % of the variance of no-swap runs (28 % over all batches) | 03 §3 | Robust in-session; curve identical across replicates (39–43 mm peak-to-peak); mechanism in finding 12 |
+| 3 | The phase curve is **smaller in swap batches** (23 mm board 1, 16 mm board 2) than in no-swap batches (40 mm). Explained: the three receptions' phases are locked by `2 ToF + e·da`, so the *apparent* curve changes with the crystal offset (2.3 vs 2.8 ppm, moved by the warm-up after each swap); the per-reception curve does not change | 03a §4 | Explained and predicted per batch (r = 0.99); E3 / E5 test the predicted oscillation |
 | 4 | Fixed 25 ms period → near-constant phase step per exchange → lag-1 ACF −0.19, every unit non-white, error power pushed to high frequency. 3 ms jitter spreads the step uniformly → white | 03 §4, 02 §3–4 | Robust |
 | 5 | After phase correction, `fp_gap_db` (median within-unit ρ = −0.36) and `fp_power_dbm` (+0.22) still predict the error inside every unit | 03 §5 | Robust |
 | 6 | Best held-out model (conditions + phase + diagnostics): residual σ **16.9 mm** vs 22.0 mm raw, calibrated (90 % coverage 0.90), +0.33 nats/sample over a global model | 06 §1–2 | Six batches, one distance: says nothing yet about other geometries |
@@ -23,7 +23,8 @@ Six completed batches × 10 runs × 60 s at 1.000 m, channel 9, preamble 512, 6.
 | 8 | Direction asymmetry: reverse − forward = −2.4 mm (−1.4 mm phase-corrected) → antenna-delay mismatch between the boards | 04 | Credible within session |
 | 9 | Jitter "effect" on bias (+3.2 mm) is **confounded**: received power moved 0.22 dB between the 09:40 and 10:30 sessions, so the setup or temperature changed | 04 §4 | Not attributable to jitter |
 | 10 | Back-to-back replicates agree to ≤ 0.6 mm bias and ≤ 1.7 % σ (between-batch SD 0.2 mm) | 04 §1, 07 §1 | **Lower bound**: re-mounting / another day not measured yet |
-| 11 | The responder's POLL and FINAL receptions weigh ≈ 35 % and 15 % of the range, the logged ANSWER reception 50 %. The responder's first-path data was not logged, so up to half of the timestamp error was invisible to every diagnostic. **Record v3 now logs it** (see "Telemetry improvements"); the explanation is tested by 03 §3.6 on the first v3 recordings | 03 §1, §3.6 | Arithmetic from the DS-TWR formula; hypothesis untested |
+| 11 | The responder's POLL and FINAL receptions weigh ≈ 35 % and 15 % of the range, the logged ANSWER reception 50 %. Their first-path phases were not logged, but they are readable from the low 6 bits of `da` and `rb`; their terms add ≈ 6 mm RMS (not the ≈ 11 mm estimated before) and are *tied* to the ANSWER phase, not independent of it | 03 §1, 03a §1, §4 | From v2 data with a decode (up to a constant); v3 logs the exact phases (E0 checks the decode) |
+| 12 | **Pixel locking**: the sub-tap part of every RX timestamp is the first-path phase, the leading-edge estimator is biased as a function of it, and that bias is readable from the *histogram* of the phase (`P − CDF(P)`, no ground truth). The implied curve has the shape of the measured one (r = 0.996) and a parameter-free three-reception correction brings σ from 22.3 to 17.5 mm (other sessions 21.0 → 18.3); a running histogram of the last 300 exchanges is enough | 03a §1, §3, §5 | Robust at preamble 512, −6 … −9 dB, two sessions. **Not** at preamble 128 or −3 dB (scale of the physical table 0.2–0.7): E6 / E7 |
 
 ### Finding 2 in detail: the first-path phase error
 
@@ -35,15 +36,17 @@ Six completed batches × 10 runs × 60 s at 1.000 m, channel 9, preamble 512, 6.
   ≈ 14 mm against a total σ of 22–23 mm). σ also depends on the phase (10 mm near 0.3–0.4, 25 mm near 0 and 1). The
   integer tap carries no such effect (taps 735–743 hold 99.9 % of samples, bias within ±3 mm; the rare tap 744 has
   +35 mm).
-- **Likely mechanism (not verified).** The receiver timestamps the frame from an interpolated leading edge of a
-  CIR sampled at 1 ns; a sub-sample position error that depends on where the edge falls between samples is the
-  standard behaviour of such estimators. Nothing in the data contradicts this, but the firmware path was not
-  inspected for it.
+- **Mechanism (03a §3).** The receiver places the leading edge between two CIR samples; such an estimate is biased as a
+  function of the sub-tap position (pixel locking), so the reported phases pile up at preferred values: the histogram of
+  `fp_phase` is not flat (2.2× uniform at 0.03, 0.55× at 0.5) with or without jitter. Because the true position is uniform
+  (the crystals beat), the bias at phase `P` is `P − CDF(P)`; this has the shape of the measured error curve (r = 0.996) with
+  no fitted parameter. The curve seen against the ANSWER phase is the *sum* of the three receptions' curves, which is why its
+  size changes (finding 3).
 - **Why it is correctable.** `fp_phase` is recorded with the same exchange, so the term can be subtracted per sample
   with a stored curve (3 harmonics per curve are enough; K = 4–6 add < 0.001 nats). Cross-validated by batch
   (curve learnt on the other batches), held-out residual σ goes 21.9 → 18.5 mm over all batches (variance −28 %) and
   23 → 18 mm in no-swap batches (variance −37 %). Curves of replicate batches overlap to within ~2 mm, so one stored
-  curve per receiver is reusable.
+  curve per receiver is reusable. The no-ground-truth alternative of finding 12 does as well or better and has no per-batch validity limit.
 - **Why fixed-rate sampling makes it look like noise structure.** The phase step between consecutive exchanges is
   nearly constant at fixed period (the boards' clocks free-run relative to the 25 ms schedule), so the phase
   rotates and the phase term becomes a deterministic oscillation sampled at a fixed step: lag-1 ACF −0.19, power at
@@ -51,12 +54,12 @@ Six completed batches × 10 runs × 60 s at 1.000 m, channel 9, preamble 512, 6.
   flatness 0.997).
 - **Limits.** (a) Only 1.0 m, one mounting, one channel/power: the curve may depend on received power or on the
   time of flight modulo a tap (E4–E6); the fine sweep E5 tests the latter. (b) The curve differs with the receiver:
-  board 2 as initiator is ≈ 16 mm peak-to-peak against ≈ 23 mm for board 1 in the same swap batches, so one curve per
+  board 2 as initiator is ≈ 16 mm peak-to-peak against ≈ 23 mm for board 1 in the same swap batches (different locks, 03a §4), so one curve per
   initiating board is used (`PHASE_BY`). (c) It is ~2× smaller in swap batches than in no-swap batches for the same
-  board (open, finding 3). (d) It removes only the part visible through the *answer* reception, see the next
-  section.
+  board: explained by the lock between the receptions (finding 3). (d) A curve against the ANSWER phase alone is only
+  valid for the crystal offset and distance it was measured at; 03a's per-reception correction does not have that limit.
 
-### Finding 11 in detail: half of the timestamp error is not observable
+### Finding 11 in detail: the responder's receptions, and why they are readable
 
 DS-TWR combines six timestamps: poll TX (A), poll RX (B), answer TX (B), answer RX (A), final TX (A), final RX (B),
 with `ra = t4−t1`, `rb = t6−t3`, `da = t3−t2`, `db = t5−t4` and `ToF = (ra·rb − da·db) / (ra+rb+da+db)`. TX
@@ -64,31 +67,50 @@ timestamps are scheduled by the chip, the **three receptions** carry the leading
 `e` on a reception changes the range by `c·w·e` with `w` from the partial derivatives of that formula
 (`physics.rx_timestamp_weights`, values at the logged intervals):
 
-| Reception | Where | Weight `w` | Diagnostics logged? |
-| --- | --- | --- | --- |
-| ANSWER RX (t4) | initiator (A) | 0.500 | yes (`ipatov_*`, `fp_*`, `rx_power_dbm`) |
-| POLL RX (t2) | responder (B) | 0.346 | **no** |
-| FINAL RX (t6) | responder (B) | 0.154 | **no** |
+| Reception | Where | Weight `w` | Diagnostics logged (v2) | Phase readable from v2 |
+| --- | --- | --- | --- | --- |
+| ANSWER RX (t4) | initiator (A) | 0.500 | yes (`ipatov_*`, `fp_*`, `rx_power_dbm`) | `fp_index mod 64` |
+| POLL RX (t2) | responder (B) | 0.346 | no | `(−da) mod 64`, up to a constant |
+| FINAL RX (t6) | responder (B) | 0.154 | no | `rb mod 64`, up to a constant |
 
-The weights sum to 1. Consequences:
+The weights sum to 1. What 03a showed:
 
-1. A phase-type error of the same size on every reception would contribute through `0.346` and `0.154` as well. If
-   the answer-RX phase term (RMS ≈ 14 mm at weight 0.5, i.e. ≈ 28 mm per unit weight) were repeated on the
-   responder's receptions with independent phases, it would add `28 mm × sqrt(0.346² + 0.154²) ≈ 11 mm` RMS, i.e.
-   about a third of the residual variance left after the correction (11² of 18² mm²). This is an **estimate under
-   an assumption** (same curve on both boards' receivers, independent phases), not a measurement; the residual
-   could equally come from other sources.
-2. Supporting hints: the corrected error is still correlated with `fp_gap_db` and `fp_power_dbm` inside every unit
-   (finding 5), and the residual σ stays ≈ 18 mm after the correction.
-3. What settles it: the responder's `ipatov_fp_index` (and first-path/RX power) for the POLL and FINAL receptions,
-   now carried back in the REPORT frame (record v3, see "Telemetry improvements"), so that all three receptions
-   can be corrected: notebook 03 §3.6 fits it and prints the held-out gain and the RMS of each reception's term. With
-   the pre-v3 record a cheaper test was: because a role swap makes the other board the logged
-   receiver, the same exchange geometry gives that board's own curve in the reverse direction (already visible
-   in finding 3's per-initiator amplitudes).
+1. The earlier estimate ("the same phase term on the responder's receptions with independent phases would add ≈ 11 mm
+   RMS, a third of the residual variance") assumed independence, and the phases are *not* independent. `ra − da = 2 ToF + e·da`
+   and `rb − db = 2 ToF − e·db` (`e` = crystal offset) are also the sums of two reception phases, so the POLL and FINAL
+   phases follow from the ANSWER phase, `2 ToF` and `e`. Measured with the decoded phases, the terms are 9.0 (ANSWER),
+   5.3 (POLL) and 2.4 mm RMS (FINAL), the responder part 6.5 mm RMS, and the three add to 13.8 mm in the no-swap batches (8.7 mm
+   in the swap batches, where `e` differs).
+2. A curve measured against the ANSWER phase only therefore absorbs the other two receptions at one particular lock position
+   `2 ToF + e·da`: 1 ppm moves it by 1.3 tap and 1 cm by 0.07 tap. It is not transferable across crystal offsets or distances
+   (the predicted amplitude oscillates with a 15 cm period, E4/E5), while per-reception tables are.
+3. The remaining residual (≈ 17–18 mm) is not the invisible responder half. The corrected error is still related to the
+   leading-edge shape (`F1–F3`, `fp_gap_db`, powers; finding 5 and 03a §6), which for the responder is only available in v3.
 4. The crystal-offset terms are handled differently: DS-TWR cancels a constant offset to first order; the offset
    itself is only weakly related to the error (median within-unit Spearman ρ = +0.09 raw, +0.15 after the phase
    correction), consistent with shared warm-up drift (finding 7) rather than a direct bias.
+
+### Finding 12 in detail: pixel locking and the parameter-free correction (03a)
+
+- **Where the phase lives.** `(ra − fp_index) mod 64` is one constant per board (up to 8-DTU steps that follow the crystal
+  offset: the receiver's clock compensation), `(ra + db) mod 512 = 0` always: the sub-tap part of a reception timestamp *is* the
+  first-path phase. The error follows the first-path phase, not the compensated timestamp (held-out σ 18.64 vs 18.86 mm).
+- **The recipe.** Per (receiving board, reception) build the histogram of the phase; the position that would make it uniform is
+  its CDF `F`; the timestamp bias at `P` is `P − F(P)` taps and the range term `0.30 m · w · (P − F(P))`. Ground truth is not used
+  and the table is blind to the unknown constant of the decoded responder phases. Synthetic check with known bias and receiver
+  noise: exact recovery (`phase.toy_pixel_locking`, tested).
+- **Results (held out, σ inside a batch).** Main (rig2, 1.00 m): raw 22.3 mm → supervised ANSWER curve 18.6 → three-reception
+  equalisation 17.5 (tables from other batches 17.6, causal running histogram 17.6). Other sessions (preamble 512): 21.0 → 18.3.
+  Predicted peak-to-peak of the apparent ANSWER curve per (batch, board) against measured: r = 0.99 (ANSWER only: 0.31).
+  Lag-1 autocorrelation of fixed-period units −0.13 → 0.00. History: 100 exchanges already remove most, 300 reach the batch value.
+- **Limits.** Scale of the physical table against the data (1 = exact): 0.90–1.04 main, 0.73–1.00 other preamble-512 sessions,
+  0.2–0.7 for preamble 128 and one −3 dB batch (which gets worse). Distances other than 0.79–1.17 m, other channels and
+  NLOS are untested. The decoded POLL/FINAL phases are smeared for board 1 as responder (swap batches only), which v3's exact
+  `fp_index` removes.
+- **Headroom.** The three leading-edge amplitudes (`F1–F3`, ANSWER reception) predict the error better than the phase does:
+  held out 14.3 mm against 18.9 mm for the phase alone, 14.8 mm for a two-number lookup on `(log F2/F1, log F3/F2)`. Measured at
+  1.00 m only. Models fed the phases of all three receptions together with the crystal offset reach 9 mm by computing `2 ToF`,
+  i.e. the (constant) distance: a leak that fails at the first distance change.
 
 ### Other numbers worth keeping (all from the 2026-11-30 selection)
 
@@ -119,10 +141,10 @@ The weights sum to 1. Consequences:
 | **E1** remount floor | How different is a *re-mounted* or *next-day* repeat? (the real A/A floor every claim is held to) | 1.0 m reference, 6 batches: boards removed and re-placed before each, 3 one day + 3 another; 6 runs × 75 s, `swaps_per_run=0` | 6 · 1.0 h | 04 §1, 07 §1 |
 | **E2** warm-up / long run | Warm-up curve of bias and clock; Allan deviation to 10³ s | Cold boards, start recording immediately: 1 run × 40 min, no swap; twice (two days) | 2 · 1.4 h | 02 §5–6, 03 §2 |
 | **E3** swap transient | Profile of the post-swap transient; does the phase curve shrink with swaps because of it? | 5 runs × 240 s, `swaps_per_run=3` (60 s segments); twice | 2 · 0.7 h | 02 §6, 03 §2–3 |
-| **E4** distance | bias(d) (scale + offset), σ(d) law, path-loss exponent, phase curve vs d | 0.3, 0.5, 0.75, 1, 1.5, 2, 3, 4, 5 m × 3 blocks, 1 m reference opening each block; 6 runs × 75 s | 27 · 4.5 h | 05 (`SWEEP="distance_m"`), 04, 06 (`NUM=["distance_m"]`) |
-| **E5** sub-tap fine sweep | Does the phase curve depend on the time of flight modulo a CIR tap (period ≈ 15 cm)? mm-level linearity of the rig | 0.90 → 1.20 m in 2 cm steps × 2 blocks; 3 runs × 75 s | 32 · 3.2 h | 05 §2 + §5 |
-| **E6** TX power | σ vs received power (link budget); saturation bias at high power | 7 presets 0 … −18 dB × 3 blocks at 1 m | 21 · 3.0 h | 05 (`SWEEP="tx_power_db"`), 04 |
-| **E7** preamble / data rate / channel | One parameter at a time vs the 512-symbol reference | preamble 64, 128, 256, 1024; 850 kbps; channel 5 (changes antenna delay: compare σ and shape, not bias) × 3 blocks | 21 · 3.0 h | 04, 05 (`SWEEP="preamble"`) |
+| **E4** distance | bias(d) (scale + offset), σ(d) law, path-loss exponent, phase curve vs d | 0.3, 0.5, 0.75, 1, 1.5, 2, 3, 4, 5 m × 3 blocks, 1 m reference opening each block; 6 runs × 75 s | 27 · 4.5 h | 05 (`SWEEP="distance_m"`), 04, 06 (`NUM=["distance_m"]`), 03a §4.4 / §6 (the ANSWER-phase curve should oscillate with distance; shape terms at other distances) |
+| **E5** sub-tap fine sweep | Does the *apparent* ANSWER-phase curve oscillate with the distance modulo a CIR tap (period ≈ 15 cm), as the lock of 03a §4 predicts, while the per-reception correction stays valid? mm-level linearity of the rig | 0.90 → 1.20 m in 2 cm steps × 2 blocks; 3 runs × 75 s | 32 · 3.2 h | 05 §2 + §5, 03a §4.4 (predicted: apparent ANSWER-phase amplitude 14–40 mm with a 15 cm period, per-reception correction unaffected) |
+| **E6** TX power | σ vs received power (link budget); saturation bias at high power | 7 presets 0 … −18 dB × 3 blocks at 1 m | 21 · 3.0 h | 05 (`SWEEP="tx_power_db"`), 04, 03a §5.1–5.2 (scale of the physical table vs power) |
+| **E7** preamble / data rate / channel | One parameter at a time vs the 512-symbol reference | preamble 64, 128, 256, 1024; 850 kbps; channel 5 (changes antenna delay: compare σ and shape, not bias) × 3 blocks | 21 · 3.0 h | 04, 05 (`SWEEP="preamble"`), 03a §5.1–5.2 (scale at preamble 128) |
 | **E8** rate × jitter | Phase dynamics and tones without the time confounding of finding 9 | 10/20/40 Hz × jitter 0/3 ms, interleaved, × 3 blocks | 18 · 2.6 h | 03 §4, 02 §4, 04 |
 | **E9** yaw | Antenna pattern: TX yaw and RX yaw separately (0–180°), re-mounted each batch | 9 orientations × 3 blocks at 1 m (repeat at 2 m if time) | 27 · 3.9 h | 04, 05 (`SWEEP="tx_yaw_deg"`) |
 | **E10** NLOS | Bias/σ/shape per material and position; which diagnostic detects it | wood, plastic, metal, human body, cardboard × mid / near RX, LOS reference opening each block | 22 · 3.2 h | 04 (`REFERENCES={"obstacle": "none"}`), 03 §5 |
@@ -163,7 +185,7 @@ real boards yet**: treat the first recording as a validation (E0) before using a
 
 | Improvement | Firmware | Host | Notebooks |
 | --- | --- | --- | --- |
-| **Responder first-path data** (finding 11): POLL and FINAL CIA diagnostics (`pl_*`, `fn_*`) of the responder, returned in a 43-byte REPORT extension | read after the ANSWER is scheduled (POLL) / before the REPORT is built (FINAL); `qorvo_telemetry.c` | parsed and bounded, derived `pl_/fn_` power metrics | `data.py` columns `pl_fp_phase`, `w_*_rx`; `models.ReceiverPhaseModel` fits one curve per receiving board over all three receptions; 03 §3.6 |
+| **Responder first-path data** (finding 11): POLL and FINAL CIA diagnostics (`pl_*`, `fn_*`) of the responder, returned in a 43-byte REPORT extension. The phase correction itself no longer needs it (03a decodes the phases from `da`, `rb`); it gives the exact, portable phases and the responder's `F1–F3` shape | read after the ANSWER is scheduled (POLL) / before the REPORT is built (FINAL); `qorvo_telemetry.c` | parsed and bounded, derived `pl_/fn_` power metrics | `data.py` columns `pl_fp_phase`, `w_*_rx`; `models.ReceiverPhaseModel` fits one curve per receiving board over all three receptions; 03 §3.6; `phase.phase_bins` uses the logged `fp_index` when present |
 | **Die temperature** of both boards | `dwt_readtempvbat` at most once a second, only while the radio is idle (initiator before each POLL, responder after the REPORT) | `temp_init_c`, `temp_resp_c` | per-board `temp_b1_c`, `temp_b2_c`; 03 §2.1; temperature as a diagnostic in 04 |
 | **Boot id and firmware build id** | `boot` in every record and ACK (chip UID + timing noise, seeded at the first host command); `fw` = `git describe` + configure time | `boot_changes` in `/api/status` and batch health; `boot`/`fw` in snapshots | quality gate `reboots`; 00 §5 lists firmware and boots per batch |
 | **CIR window** around the first path every N-th exchange (off by default) | 32 raw accumulator samples read after the FINAL is scheduled; `CIR <N>` command | `POST /api/radio/cir`, `cir.ndjson` per run | `data.load_cir`, `physics.cir_features`; 03 §7; `cir=N` tag in 07's schedules |
@@ -182,15 +204,16 @@ accuracy (use differences).
    the initiator a few degrees warmer than the responder after minutes). The yield of exchanges must equal the
    pre-v3 yield (≥ 99 % at 40 Hz on USB): if exchanges fail now, the REPORT length or the extra SPI reads are the
    suspects (`DIAG` counters `reply_lat_max_us`, `compute_failed`).
-4. Notebook 03 §3.6: with real data the three-reception model must beat the answer-only model on held-out batches;
-   if the responder curves are as large as the initiator's the responder term is ≈ 11 mm RMS and the residual σ drops
-   from 18 mm towards 14 mm; if it does not improve, finding 11's explanation is wrong and this section says so.
+4. Notebook 03a §1/§3.3 on the E0 batches: the logged responder phases (`pl_`/`fn_fp_index mod 64`) must equal the decoded ones
+   (`(−da) mod 64`, `rb mod 64`) up to one constant per board and the clock step; notebook 03 §3.6 and 03a §5 then give the
+   held-out gain of the exact three-reception tables. If the logged phases do not match the decode, 03a §4's locks and
+   finding 12 need rechecking before the firmware correction is used.
 5. Notebook 03 §7: windows present, `first_tap` ≈ `fp_index/64 − 8`, profile peaks near the first path. If the
    CIR read ever costs an exchange (yield drops when `cir=20` is on), turn it off (`{"every": 0}`) and report.
 
 ## How the notebooks use new data
 
-`00` inventory and labels → `01` look at a batch → `02` noise anatomy → `03` mechanisms (phase curve, diagnostics)
+`00` inventory and labels → `01` look at a batch → `02` noise anatomy → `03` mechanisms (phase curve, diagnostics) → `03a` the first-path phase in depth (mechanism, three-reception correction)
 → `04` matched contrasts for categorical factors / `05` response laws for swept factors → `06` rescore the
 models (set `SAVE_SCOREBOARD = True` to keep the history) → `07` update the plan with the measured variance.
 Every notebook selects data with `SINCE / RIG / NAME_CONTAINS` and picks up new factors automatically through

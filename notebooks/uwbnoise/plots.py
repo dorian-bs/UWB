@@ -68,15 +68,22 @@ def timeseries(
     return ax
 
 
-def hist_with_fits(x: np.ndarray, families: Sequence[str] = ("normal", "student_t"), ax=None, bins: int = 80):
-    """Density histogram (mm) with ML fits of the given ``stats.FAMILIES``."""
+def hist_with_fits(
+    x: np.ndarray,
+    families: Sequence[str] = ("normal", "student_t"),
+    ax=None,
+    bins: int = 80,
+    gmm_max_components: int = 6,
+):
+    """Density histogram (mm) with maximum-likelihood fits of the requested families."""
     ax = _ax(ax)
     x = np.asarray(x, float)
     ax.hist(1e3 * x, bins, density=True, color="#c9c8c3", edgecolor="none")
     grid = np.linspace(x.min(), x.max(), 400)
     for i, fam in enumerate(families):
-        f = ns.fit_family(fam, x)
-        ax.plot(1e3 * grid, np.exp(f.logpdf(grid)) / 1e3, color=PALETTE[i], label=fam)  # per mm
+        f = ns.fit_family(fam, x, gmm_max_components=gmm_max_components)
+        label = f"{fam} (BIC k={f.gm.n_components})" if fam == "gmm:auto" else fam
+        ax.plot(1e3 * grid, np.exp(f.logpdf(grid)) / 1e3, color=PALETTE[i], label=label)  # per mm
     ax.set(xlabel="error [mm]", ylabel="density [1/mm]")
     ax.legend()
     return ax

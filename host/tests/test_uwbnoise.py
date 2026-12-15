@@ -10,7 +10,7 @@ import pytest
 pd = pytest.importorskip("pandas")
 pytest.importorskip("matplotlib")
 
-from uwbnoise import data, design, effects, physics  # noqa: E402
+from uwbnoise import data, design, effects, phase, physics  # noqa: E402
 from uwbnoise import models as nm  # noqa: E402
 from uwbnoise import stats as ns  # noqa: E402
 
@@ -112,6 +112,33 @@ def test_family_comparison_prefers_heavy_tails_for_student_t_data():
     table = ns.compare_families(x)
     assert table.loc[0, "family"] in {"student_t", "laplace", "gmm2"}
     assert table.set_index("family").loc["normal", "d_aic"] > 50
+
+
+def test_fit_family_accepts_manual_gmm_component_count():
+    rng = np.random.default_rng(0)
+    x = np.concatenate([rng.normal(-2, 0.3, 300), rng.normal(2, 0.3, 300)])
+
+    fitted = ns.fit_family("gmm:3", x)
+
+    assert fitted.gm.n_components == 3
+
+
+def test_fit_family_selects_gmm_component_count_by_bic():
+    rng = np.random.default_rng(0)
+    x = np.concatenate([rng.normal(-2, 0.3, 300), rng.normal(2, 0.3, 300)])
+
+    fitted = ns.fit_family("gmm:auto", x, gmm_max_components=4)
+
+    assert fitted.gm.n_components == 2
+
+
+def test_fit_family_log_normal_alias_fits_centered_errors():
+    x = np.random.default_rng(0).lognormal(0, 0.4, 500)
+    x -= np.median(x)
+
+    fitted = ns.fit_family("lognormal", x)
+
+    assert np.isfinite(fitted.logpdf(x)).all()
 
 
 def synthetic_samples() -> pd.DataFrame:
@@ -461,3 +488,102 @@ def test_receiver_phase_model_splits_terms_by_reception_and_tests_curve_sharing(
     grid = np.linspace(0, 1, 5)
     assert np.allclose(separate.curve(1, grid, "answer"), separate.curve(1, grid, "poll"), atol=0.003)
     assert np.allclose(sum(separate.terms(s).values()), separate.phase_term(s))
+
+
+def _locked_exchanges(
+    n: int = 60_000, seed: int = 0, tof_dtu: float = 426.4, ppm: float = 2.8, noise: float = 0.05
+):
+    """Exchanges with the three reception phases tied by the DS-TWR locks and the estimator's bias as error.
+
+    True sub-tap positions: ANSWER uniform, POLL and FINAL tied to it by ``2 ToF + e da`` / ``2 ToF - e db``.
+    Receiver noise (taps) moves the position the estimator sees; the estimator maps it with a fixed biased
+    function. The range error is ``kappa * sum_k w_k (P_k - tau_k)`` and the intervals carry the phases.
+    """
+    rng = np.random.default_rng(seed)
+    bias = lambda u: 0.08 * np.sin(2 * np.pi * (u - 0.05)) + 0.02 * np.sin(4 * np.pi * (u - 0.05))  # noqa: E731
+    da = 83_180_000 + rng.integers(-5000, 5000, n)
+    db = 186_630_000 + rng.integers(-5000, 5000, n)
+    tau = {"answer": rng.random(n)}
+    tau["poll"] = (tof_dtu + ppm * 1e-6 * da) / 64 - tau["answer"]
+    tau["final"] = (tof_dtu - ppm * 1e-6 * db) / 64 - tau["answer"]
+    est = {k: ((v := (t % 1.0) + rng.normal(0, noise, n)) + bias(v)) % 1.0 for k, t in tau.items()}
+    w = {"answer": 0.5, "poll": 0.35, "final": 0.15}
+    err = phase.KAPPA_M * sum(w[k] * (((est[k] - tau[k]) + 0.5) % 1.0 - 0.5) for k in w)
+    ph = {k: np.minimum((v * 64).astype(int), 63) for k, v in est.items()}
+    return pd.DataFrame(
+        {
+            "board": 1, "peer": 2, "unit": "u", "err_m": err,
+            "ipatov_fp_index": 64 * 740 + ph["answer"], "da_dtu": 64 * (da // 64) - ph["poll"],
+            "rb_dtu": 64 * 3_000_000 + ph["final"], "db_dtu": db, "ra_dtu": da + tof_dtu,
+            "pl_fp_index": np.nan, "fn_fp_index": np.nan, "clock_ppm": ppm,
+            "w_ans_rx": w["answer"], "w_poll_rx": w["poll"], "w_final_rx": w["final"],
+        }
+    )  # fmt: skip
+
+
+def test_phase_bins_read_the_three_receptions_from_the_intervals():
+    s = _locked_exchanges(1000)
+    b = phase.phase_bins(s)
+    assert (b["ph_answer"] == s["ipatov_fp_index"] % 64).all()
+    assert (b["ph_poll"] == (-s["da_dtu"]) % 64).all() and (b["ph_final"] == s["rb_dtu"] % 64).all()
+    s["pl_fp_index"], s["fn_fp_index"] = 64 * 741 + 5, 64 * 742 + 9  # v3 records carry the exact phases
+    b3 = phase.phase_bins(s)
+    assert (b3["ph_poll"] == 5).all() and (b3["ph_final"] == 9).all()
+    assert (phase.phase_bins(s, prefer_logged=False)["ph_poll"] == b["ph_poll"]).all()
+    with pytest.raises(ValueError):
+        phase.phase_bins(s.assign(da_dtu=np.nan))
+    with pytest.raises(ValueError):
+        phase.add_equalised(s.assign(batch="only"), mode="other")
+
+
+def test_equalisation_recovers_a_known_bias_even_with_receiver_noise():
+    f = lambda x: 0.08 * np.sin(2 * np.pi * (x - 0.05)) + 0.02 * np.sin(4 * np.pi * (x - 0.05))  # noqa: E731
+    for noise in (0.0, 0.12):  # noise enters before the estimator and leaves the position uniform
+        t = phase.toy_pixel_locking(f, noise_taps=noise, n=300_000)
+        assert np.corrcoef(t["truth"], t["recovered"])[0, 1] > 0.999
+        assert np.ptp(t["recovered"]) == pytest.approx(np.ptp(t["truth"]), rel=0.03)
+    assert abs(phase.implied_bias_taps(np.arange(64).repeat(50)).max()) < 1e-9  # uniform phase: no bias
+
+
+def test_pixel_lock_removes_the_phase_error_without_using_the_error():
+    s = _locked_exchanges()
+    lock = phase.PixelLock(smooth=0).fit(s)
+    term = lock.term_m(s)
+    fit = phase.scale_check(s["err_m"].to_numpy(), term)
+    assert fit["scale"] == pytest.approx(1.0, abs=0.1)  # the table has the physical scale, nothing was fitted
+    assert (s["err_m"] - term).std() < 0.8 * s["err_m"].std()
+    parts = lock.terms(s)
+    assert parts["answer"].std() > parts["poll"].std() > parts["final"].std()
+    # the unknown decode constant of the responder phases does not matter
+    moved = s.assign(da_dtu=s["da_dtu"] + 11, rb_dtu=s["rb_dtu"] + 23)
+    assert np.allclose(phase.PixelLock(smooth=0).fit(moved).term_m(moved), term, atol=1e-9)
+    assert set(lock.to_dict()["tables"]) == {"b1/answer", "b2/poll", "b2/final"}
+
+
+def test_the_locks_give_two_tof_and_scan_shifts_the_responder_phases_only():
+    s = _locked_exchanges(2000)
+    da, db = s["da_dtu"].to_numpy(), s["db_dtu"].to_numpy()
+    rb = db / (1 + 2.8e-6) + 426.4  # responder round of an exchange with the same clock offset
+    s = s.assign(ra_dtu=da * (1 + 2.8e-6) + 426.4 * (1 + 2.8e-6), rb_dtu=rb)
+    s["clock_ppm"] = physics.clock_offset_ppm(s["ra_dtu"], s["rb_dtu"], s["da_dtu"], s["db_dtu"])
+    res = phase.lock_residual(s)
+    assert abs(np.median(res["two_tof_ap"]) - 426.4) < 1.0 and abs(np.median(res["two_tof_af"]) - 426.4) < 1.0
+    lock = phase.PixelLock(smooth=1).fit(s)
+    assert np.allclose(phase.lock_scan(s, lock), lock.term_m(s))
+    one_tap = 64 * physics.DTU_S * physics.C_AIR_M_S / 2  # distance that shifts 2 ToF by exactly one tap
+    assert np.allclose(phase.lock_scan(s, lock, dd_m=one_tap), lock.term_m(s))  # periodic in the tap
+    assert not np.allclose(phase.lock_scan(s, lock, dd_m=one_tap / 2), lock.term_m(s))
+
+
+def test_online_correction_is_causal_and_learns_quickly():
+    s = _locked_exchanges(6000)
+    term = phase.online_term_m(s, window=1000, refresh=50, warmup=300)
+    assert np.isnan(term[:300]).all() and np.isfinite(term[300:]).all()
+    changed = s.copy()
+    # the future must not leak into the past
+    changed.loc[3000:, ["ipatov_fp_index", "da_dtu", "rb_dtu"]] += 17
+    term2 = phase.online_term_m(changed, window=1000, refresh=50, warmup=300)
+    assert np.allclose(term[:3000], term2[:3000], equal_nan=True)
+    assert (s["err_m"] - term)[300:].std() < 0.8 * s["err_m"][300:].std()
+    by_unit = phase.online_term_by_unit(s, window=1000, refresh=50, warmup=300)
+    assert np.allclose(by_unit.to_numpy(), term, equal_nan=True)

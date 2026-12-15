@@ -351,12 +351,19 @@ def units_needed(delta: float, sd: float, alpha: float = 0.05, power: float = 0.
 
 
 class _Mixture:
-    """Two-component Gaussian mixture exposing the same ``logpdf`` as a scipy frozen distribution."""
+    """Gaussian mixture exposing the same ``logpdf`` as a scipy frozen distribution."""
 
-    def __init__(self, x: np.ndarray, seed: int = 0) -> None:
+    def __init__(self, x: np.ndarray, seed: int = 0, n_components: int = 2) -> None:
         from sklearn.mixture import GaussianMixture
 
-        self.gm = GaussianMixture(2, random_state=seed, n_init=3, reg_covar=1e-10).fit(x.reshape(-1, 1))
+        x = np.asarray(x, float)
+        if x.size == 0:
+            raise ValueError("a Gaussian mixture needs at least one sample")
+        if not 1 <= n_components <= x.size:
+            raise ValueError("GMM component count must be between 1 and the number of samples")
+        self.gm = GaussianMixture(n_components, random_state=seed, n_init=3, reg_covar=1e-10).fit(
+            x.reshape(-1, 1)
+        )
 
     def logpdf(self, x: np.ndarray) -> np.ndarray:
         return self.gm.score_samples(np.asarray(x).reshape(-1, 1))
@@ -376,10 +383,29 @@ FAMILIES: dict[str, tuple[object, int]] = {
 }
 
 
-def fit_family(name: str, x: np.ndarray, seed: int = 0):
+def fit_family(name: str, x: np.ndarray, seed: int = 0, gmm_max_components: int = 6):
     """Maximum-likelihood fit; returns an object with ``logpdf`` (and ``cdf``)."""
     if name == "gmm2":
-        return _Mixture(x, seed)
+        return _Mixture(x, seed=seed, n_components=2)
+    if name.startswith("gmm:"):
+        count = name.removeprefix("gmm:")
+        if count == "auto":
+            x = np.asarray(x, float)
+            if gmm_max_components < 1:
+                raise ValueError("gmm_max_components must be at least 1")
+            candidates = [
+                _Mixture(x, seed=seed, n_components=k) for k in range(1, min(gmm_max_components, x.size) + 1)
+            ]
+            if not candidates:
+                raise ValueError("automatic GMM fitting needs at least one sample")
+            return min(candidates, key=lambda fit: fit.gm.bic(x.reshape(-1, 1)))
+        try:
+            n_components = int(count)
+        except ValueError as exc:
+            raise ValueError(f"invalid GMM family {name!r}; use 'gmm:N' or 'gmm:auto'") from exc
+        return _Mixture(x, seed=seed, n_components=n_components)
+    if name == "lognormal":
+        name = "shifted_lognormal"
     dist, _ = FAMILIES[name]
     return dist(*dist.fit(x))
 

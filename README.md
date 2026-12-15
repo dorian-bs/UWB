@@ -119,7 +119,7 @@ data/loss_probe/                         `make probe-loss` outputs
 | `make verify` | lint + all tests |
 | `make test` / `make lint` / `make fmt` | tests / ruff check / ruff format + autofix |
 | `make demo` / `make replay` | dashboard on synthetic / fixture data |
-| `make notebooks` | re-run the noise-characterisation notebooks (`notebooks/00`–`07`) on the recorded batches |
+| `make notebooks` | re-run the noise-characterisation notebooks (`notebooks/00`–`07`, `03a`) on the recorded batches |
 | `make probe-loss` | sample-loss matrix over two USB boards (dashboard stopped) |
 | `make build`, `make esp-config`, `make esp-build`, `make esp-flash`, `make stm-flash` | firmware (toolchains/boards needed) |
 

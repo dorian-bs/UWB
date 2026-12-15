@@ -40,7 +40,7 @@ robot control, learned models on the MCU.
 | `epuck-stm32-main/` | STM32F405 firmware (CubeMX project + Qorvo DW3000 driver) |
 | `epuck-esp32-main/` | ESP32-S3 UART↔TCP bridge (ESP-IDF) |
 | `scripts/` | Thin setup/build/flash/run wrappers |
-| `notebooks/` | Noise-characterisation notebooks `00`–`07` and their source package `uwbnoise/` (need `host[notebook]`) |
+| `notebooks/` | Noise-characterisation notebooks `00`–`07` (and `03a`) and their source package `uwbnoise/` (need `host[notebook]`) |
 | `plotting/` | One-off comparison plot scripts for specific recorded batches |
 | `data/` | `fixtures/` (committed), `sessions/` (ignored recordings), `loss_probe/` |
 | `docs/` | This documentation |
@@ -136,7 +136,7 @@ Run with `make test`. Fully hardware-free.
 | `test_experiments.py`, `test_experiment_api.py` | Batch scheduling, directions, persistence, API |
 | `test_analysis.py`, `test_analysis_jobs.py` | Numerics, snapshots/hashes, worker behaviour |
 | `test_calibration.py` | Capture, evaluation, apply, audit |
-| `test_uwbnoise.py`, `test_loss_probe.py` | Notebook package (loader on a synthetic batch, physics, statistics, phase model, contrasts, schedules), probe summaries |
+| `test_uwbnoise.py`, `test_loss_probe.py` | Notebook package (loader on a synthetic batch, physics, statistics, phase model, first-path phase tables and locks, contrasts, schedules), probe summaries |
 | `display.test.cjs`, `experiment_analysis.test.cjs` (run by `test_display.py`) | Browser logic under Node's built-in runner |
 | `test_firmware_control.py` + `firmware/*.c`, `firmware/stubs/` | Compile and run real firmware control/log/radio/telemetry code natively; syntax-check `qorvo_port.c` (skipped without a C compiler) |
 | `test_telemetry_v3.py` | Record v3 parsing and bounds, derived responder metrics, CIR lines and `cir.ndjson`, reboot detection, and lines written by the firmware formatter parsed by the host parser |
@@ -168,6 +168,7 @@ the notebooks import directly (their working directory is `notebooks/`). Install
 | `01_session_explorer` | One batch / run: time series, direction segments, distribution, ACF, PSD, diagnostics over time |
 | `02_noise_anatomy` | Per condition: unit summaries, distribution families, dependence, spectra, Allan deviation, drift and transients, variance components |
 | `03_error_mechanisms` | DS-TWR timing, crystal offset, die temperature (v3), first-path sub-tap phase curve (cross-validated), joint three-reception phase model (v3), phase dynamics, diagnostics, outliers, raw CIR windows |
+| `03a_first_path_phase` | The first-path phase error in depth: phase inside the timestamps, pixel-locking bias read from the phase histogram, the locks between the three receptions (why the curve changes with crystal offset and distance), ground-truth-free correction (stored / causal), what is left, live recipe |
 | `04_condition_effects` | A/A floor, matched contrasts per factor with cluster tests and Holm, forest plot, confounding check, ad-hoc comparator |
 | `05_response_curves` | Laws along a swept factor: bias(x), σ(x), path loss, phase curve vs x, leave-one-level-out (synthetic dry run when not yet swept) |
 | `06_noise_models` | Leave-one-batch-out scoreboard, calibration, conditional + generative simulators, versioned JSON export |
@@ -180,6 +181,8 @@ the notebooks import directly (their working directory is `notebooks/`). Install
 | `stats.py` | Unit-level (cluster) statistics, temporal structure, spectra, distribution families | `cluster_permutation_test`, `compare_datasets`, `variance_components`, `welch_psd`, `binned_stats`, `allan_deviation` |
 | `effects.py` | Conditions, A/A floor, matched contrasts, credibility | `condition_key` (`ABBREV`), `aa_floor`, `contrasts`, `effects_table`, `readjust` |
 | `models.py` | Noise models (harmonic phase terms, diagnostics, batch offset τ), scoreboard, samplers, export | `ParametricModel`, `LookupModel`, `ReceiverPhaseModel`, `scoreboard`, `out_of_fold`, `add_phase_corrected`, `add_phase_corrected_full`, `simulate_from_frames`, `simulate_phase_walk`, `save_model` |
+| `phase.py` | First-path phase: the three reception phases from the intervals, implied bias tables from the phase histogram, three-reception range term, causal running version, locks / scans, held-out information tests | `phase_bins`, `implied_bias_taps`, `PixelLock`, `add_equalised`, `online_term_by_unit`, `lock_residual`, `lock_scan`, `scale_check`, `heldout_sigma` |
+| `phase_plots.py` | The figures of notebook 03a | `anatomy`, `occupancy_vs_bias`, `locks`, `composite`, `lock_map`, `amplitude_scan`, `ladder` |
 | `plots.py` | Shared matplotlib figures, fixed categorical palette | `timeseries`, `acf_panel`, `psd_panel`, `allan_panel`, `binned_curve`, `forest`, `compare_panel` |
 | `design.py` | Power analysis, randomised block schedules, synthetic dry-run sweeps | `nested_sds`, `mde_grid`, `schedule`, `synthetic_sweep` |
 
@@ -194,6 +197,7 @@ The data campaign these notebooks are built for is in [NOISE_CAMPAIGN.md](NOISE_
 | Add a field to the range record | `qorvo_port.c` (JSON printf) → `core.py` `parse_range_line` → `REFERENCE.md` → fixtures/tests; bump `v` if breaking |
 | Add a derived per-sample value (host-side) | `core.py` (`derive_diagnostics`/`LabState`) → series in `app.js` `SERIES` → test |
 | New experimental factor (offline analysis) | Nothing in code: type `key=value` in the batch notes (or add a column to `notebooks/conditions.csv`); it appears in `data.varying_factors` and notebooks 04/05 |
+| Change the first-path-phase correction (tables, scale, causal window) | `notebooks/uwbnoise/phase.py` (`PixelLock`, `online_term_m`) → `host/tests/test_uwbnoise.py` → `03a` §5 |
 | New analysis statistic / model | `notebooks/uwbnoise/stats.py` or `models.py` → `host/tests/test_uwbnoise.py` → call it from a notebook |
 | New radio parameter | `qorvo_radio_control.*`, `qorvo_control.c` (command), `qorvo_settings.c` (persist) → `radio.py` `RadioConfig`/`device_values` → `app.js` + `index.html` → `test_radio.py`, firmware tests |
 | New USB command | `qorvo_control.c` + `qorvo_port.c` → `SerialBoard.command` in `radio.py` → `REFERENCE.md` |
