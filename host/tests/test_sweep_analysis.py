@@ -32,9 +32,23 @@ def write_sweep(root: Path, combinations: list[dict], *, sweep_id: str = SWEEP_I
             with (session / "telemetry.ndjson").open("w") as stream:
                 for step, value in enumerate(noise):
                     residual = combo.get("bias", 0.0) + value
-                    sample = {"type": "range", "board": 1, "seq": step, "time_ms": step * 25, "valid": True,
-                              "raw_m": 2.0 + residual, "corrected_m": 2.0 + residual, "expected_m": 2.0,
-                              "rx_power_dbm": -80.0 + combo.get("rx", 0.0), "fp_gap_db": -10.0}  # fmt: skip
+                    # Raw receiver fields: 1000 symbols accumulated, gain step 2 (none: a v3 record), level
+                    # -80 dBm (+ the combination's offset). The derived values stored next to them are
+                    # wrong on purpose: the analysis must derive them again.
+                    power = round(
+                        1000**2
+                        / 2**21
+                        * 10 ** ((-80 + combo.get("rx", 0.0) - 6 * (combo.get("dgc") or 2) + 121.7) / 10)
+                    )
+                    sample = {"type": "range", "v": 4, "board": 1, "seq": step, "time_ms": step * 25,
+                              "valid": True, "raw_m": 2.0 + residual, "corrected_m": 2.0 + residual,
+                              "expected_m": 2.0, "ipatov_power": power, "ipatov_f1": 22000,
+                              "ipatov_f2": 22000, "ipatov_f3": 22000, "ipatov_accum_count": 1000,
+                              "rx_power_dbm": 0.0, "fp_gap_db": 0.0}  # fmt: skip
+                    if combo.get("dgc", 2) is None:
+                        sample["v"] = 3
+                    else:
+                        sample["ipatov_dgc"] = combo.get("dgc", 2)
                     stream.write(json.dumps(sample) + "\n")
             runs.append({"run_id": run_id, "state": "completed", "session": f"runs/{run_id}",
                          "sample_count": count, "duration_s": count * 0.025})  # fmt: skip
@@ -107,7 +121,11 @@ def test_sweep_metrics_recover_the_known_noise_and_name_the_setting_that_matters
     assert [row["index"] for row in rows] == [1, 2, 3, 4]
     assert [row["sigma_mm"] for row in rows] == pytest.approx([10, 10, 30, 30], rel=0.12)
     assert [row["bias_mm"] for row in rows] == pytest.approx([2, -4, 2, 3], abs=2)
-    assert rows[0]["n"] == 800 and rows[0]["runs"] == 2 and rows[0]["rx_power_dbm"] == pytest.approx(-80)
+    assert (
+        rows[0]["n"] == 800
+        and rows[0]["runs"] == 2
+        and rows[0]["rx_power_dbm"] == pytest.approx(-80, abs=0.1)
+    )
     assert rows[0]["rate_hz_observed"] == pytest.approx(40)
     assert rows[0]["sigma_1s_mm"] == pytest.approx(rows[0]["sigma_mm"] * math.sqrt(rows[0]["tau"] / 40))
     assert [factor["key"] for factor in data["factors"]] == ["preamble", "tx_power_db"]
@@ -131,6 +149,18 @@ def test_correlated_readings_cost_precision_at_the_same_spread(tmp_path):
     assert slow["tau"] > 4 * white["tau"]
     assert slow["lag1"] == pytest.approx(0.8, abs=0.1)
     assert slow["sigma_1s_mm"] > white["sigma_1s_mm"]
+
+
+def test_received_power_needs_the_gain_step_and_ignores_stored_levels(tmp_path):
+    write_sweep(tmp_path, [
+        {"label": "ch5 pre128 850k 0dB 10Hz", "sigma": 0.01, "dgc": 4, "rx": -6.0},
+        {"label": "ch5 pre128 850k -12dB 10Hz", "sigma": 0.01, "dgc": None},
+    ])  # fmt: skip
+    gain_step, old_record = analyse_sweep(load(tmp_path), lambda batch_id: tmp_path / batch_id)[
+        "combinations"
+    ]
+    assert gain_step["rx_power_dbm"] == pytest.approx(-86, abs=0.1)
+    assert old_record["rx_power_dbm"] is None and old_record["fp_gap_db"] is not None
 
 
 def test_a_combination_without_data_is_listed_and_warned_about(tmp_path):

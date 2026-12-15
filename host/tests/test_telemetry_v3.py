@@ -1,4 +1,4 @@
-"""Record v3: responder diagnostics, temperatures, boot id, CIR windows (host side and firmware output)."""
+"""Records v3/v4: responder diagnostics, gain steps, temperatures, boot id, CIR windows."""
 
 from __future__ import annotations
 
@@ -16,41 +16,63 @@ from uwb_lab.core import LabState, SessionRecorder, derive_diagnostics, parse_ci
 ROOT = Path(__file__).resolve().parents[2]
 PLATFORM = ROOT / "epuck-stm32-main/ThirdParty/qorvo_dw3/platform"
 
-V3 = {
-    "type": "range", "v": 3, "board": 1, "peer": 2, "seq": 7, "time_ms": 1000, "raw_m": 1.0123,
+V4 = {
+    "type": "range", "v": 4, "board": 1, "peer": 2, "seq": 7, "time_ms": 1000, "raw_m": 1.0123,
     "corrected_m": 1.0123, "valid": True, "radio_revision": 3, "ipatov_power": 700, "ipatov_f1": 38000,
     "ipatov_f2": 44000, "ipatov_f3": 25000, "ipatov_fp_index": 47117, "ipatov_accum_count": 459,
-    "cia_diag1": 5, "ra_dtu": 1, "rb_dtu": 2, "da_dtu": 3, "db_dtu": 4,
+    "ipatov_dgc": 3, "cia_diag1": 5, "ra_dtu": 1, "rb_dtu": 2, "da_dtu": 3, "db_dtu": 4,
     "pl_fp_index": 47301, "pl_accum": 459, "pl_power": 712, "pl_f1": 40001, "pl_f2": 44002, "pl_f3": 26003,
+    "pl_dgc": 2,
     "fn_fp_index": 47822, "fn_accum": 460, "fn_power": 4000000001, "fn_f1": 70000, "fn_f2": 1, "fn_f3": 0,
+    "fn_dgc": 7,
     "temp_init_cdeg": 3412, "temp_resp_cdeg": -250, "boot": "0badf00d",
 }  # fmt: skip
+GAIN_STEPS = ("ipatov_dgc", "pl_dgc", "fn_dgc")
+# What v3 firmware wrote: the same record without the gain steps.
+V3 = {**{k: v for k, v in V4.items() if k not in GAIN_STEPS}, "v": 3}
 
 
 def parse(**changes):
-    record = {**V3, **changes}
+    record = {**V4, **changes}
     return parse_range_line(json.dumps({k: v for k, v in record.items() if v is not None}))
 
 
-def test_v3_record_keeps_every_field_and_derives_responder_metrics():
+def test_v4_record_keeps_every_field_and_derives_levels_with_the_gain_step_of_each_reception():
     sample = parse()
-    assert sample is not None and sample["v"] == 3
-    for key in ("pl_fp_index", "fn_power", "temp_init_cdeg", "temp_resp_cdeg", "boot"):
-        assert sample[key] == V3[key]
+    assert sample is not None and sample["v"] == 4
+    for key in ("pl_fp_index", "fn_power", "temp_init_cdeg", "temp_resp_cdeg", "boot", *GAIN_STEPS):
+        assert sample[key] == V4[key]
     derived = derive_diagnostics(sample)
     assert derived["temp_init_c"] == pytest.approx(34.12) and derived["temp_resp_c"] == pytest.approx(-2.5)
     for prefix in ("", "pl_", "fn_"):
         assert derived[f"{prefix}rx_power_dbm"] is not None and derived[f"{prefix}fp_gap_db"] is not None
     # The responder's POLL reception is a different frame from the logged ANSWER: its values differ.
     assert derived["pl_rx_power_dbm"] != derived["rx_power_dbm"]
+    # Each reception is corrected with its own gain step; the gap needs none.
+    shifted = derive_diagnostics(parse(ipatov_dgc=4, pl_dgc=5))
+    assert shifted["rx_power_dbm"] == pytest.approx(derived["rx_power_dbm"] + 6)
+    assert shifted["pl_fp_power_dbm"] == pytest.approx(derived["pl_fp_power_dbm"] + 18)
+    assert shifted["fn_rx_power_dbm"] == pytest.approx(derived["fn_rx_power_dbm"])
+    assert shifted["fp_gap_db"] == pytest.approx(derived["fp_gap_db"])
 
 
-def test_v3_without_responder_data_or_temperatures_still_parses():
-    keys = [k for k in V3 if k.startswith(("pl_", "fn_")) or k.startswith("temp_")]
+def test_v3_records_still_parse_but_have_no_absolute_level():
+    sample = parse_range_line(json.dumps(V3))
+    assert sample is not None and sample["v"] == 3 and "ipatov_dgc" not in sample and "pl_dgc" not in sample
+    derived = derive_diagnostics(sample)
+    for prefix in ("", "pl_", "fn_"):
+        assert derived[f"{prefix}rx_power_dbm"] is None and derived[f"{prefix}fp_power_dbm"] is None
+        assert derived[f"{prefix}fp_gap_db"] is not None
+    # The same record with its gain steps gives the same gap.
+    assert derive_diagnostics(parse())["fp_gap_db"] == pytest.approx(derived["fp_gap_db"])
+
+
+def test_v4_without_responder_data_or_temperatures_still_parses():
+    keys = [k for k in V4 if k.startswith(("pl_", "fn_")) or k.startswith("temp_")]
     sample = parse(**dict.fromkeys(keys))
     assert sample is not None and "pl_fp_index" not in sample and "temp_init_cdeg" not in sample
     assert "pl_rx_power_dbm" not in derive_diagnostics(sample)
-    old = {k: v for k, v in V3.items() if k not in keys and k != "boot"}
+    old = {k: v for k, v in V4.items() if k not in (*keys, *GAIN_STEPS, "boot")}
     assert parse_range_line(json.dumps({**old, "v": 2}))["v"] == 2  # records of earlier firmware
 
 
@@ -58,6 +80,10 @@ def test_v3_without_responder_data_or_temperatures_still_parses():
     "changes",
     [
         {"pl_f2": None},  # a group is complete or absent
+        {"pl_dgc": None},  # ... including its gain step
+        {"fn_dgc": 8},
+        {"ipatov_dgc": None},  # v4 always carries the ANSWER gain step
+        {"ipatov_dgc": -1},
         {"fn_fp_index": 70000},
         {"pl_power": -1},
         {"temp_init_cdeg": 40000},
@@ -65,7 +91,7 @@ def test_v3_without_responder_data_or_temperatures_still_parses():
         {"boot": 12345678},
     ],
 )
-def test_v3_rejects_inconsistent_fields(changes):
+def test_v4_rejects_inconsistent_fields(changes):
     assert parse(**changes) is None
 
 
@@ -105,7 +131,7 @@ def test_runtime_records_cir_windows_next_to_the_telemetry(client):
     runtime = app_module.runtime
     session = runtime.recorder.start("cir run", "test")
     asyncio.run(runtime.ingest(json.dumps(CIR)))
-    asyncio.run(runtime.ingest(json.dumps(V3)))
+    asyncio.run(runtime.ingest(json.dumps(V4)))
     runtime.recorder.stop()
     assert len((session / "cir.ndjson").read_text().splitlines()) == 1
     assert len((session / "telemetry.ndjson").read_text().splitlines()) == 1  # telemetry stays range-only
@@ -136,8 +162,9 @@ def test_lines_written_by_the_firmware_formatter_parse_on_the_host():
         exe.unlink(missing_ok=True)
     full, no_peer, cir = lines
     sample = parse_range_line(full)
-    assert sample is not None and sample["v"] == 3 and sample["boot"] == "0badf00d"
+    assert sample is not None and sample["v"] == 4 and sample["boot"] == "0badf00d"
     assert sample["pl_fp_index"] == 47301 and sample["fn_power"] == 4000000001
+    assert (sample["ipatov_dgc"], sample["pl_dgc"], sample["fn_dgc"]) == (3, 2, 7)
     assert sample["temp_init_cdeg"] == 3412 and sample["temp_resp_cdeg"] == -250
     assert sample["ra_dtu"] == 83190451 and sample["raw_m"] == pytest.approx(0.9791)
     bare = parse_range_line(no_peer)
@@ -149,7 +176,7 @@ def test_lines_written_by_the_firmware_formatter_parse_on_the_host():
 
 def test_a_changed_boot_id_counts_as_a_reboot_per_board():
     state = LabState()
-    line = lambda **c: json.dumps({**V3, **c})  # noqa: E731
+    line = lambda **c: json.dumps({**V4, **c})  # noqa: E731
     state.add_line(line(board=1, seq=1))
     state.add_line(line(board=2, seq=1, boot="11111111"))  # the other board after a role swap: not a reboot
     state.add_line(line(board=1, seq=2))

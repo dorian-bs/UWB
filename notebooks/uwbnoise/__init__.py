@@ -8,7 +8,7 @@ Modules (notebooks import them as ``from uwbnoise import data, stats, ...``):
 ``effects``  A/A noise floor and condition contrasts with proof
 ``models``   noise models, leave-one-batch-out scoreboard, generative sampler
 ``plots``    the figures shared by several notebooks
-``phase``    first-path phase: bias from the phase histogram, locks between the receptions, live correction
+``phase``    first-path error per reception: phase bias, locks between the receptions, edge shape model
 ``phase_plots``  the figures of notebook 03a
 ``design``   power analysis and randomised campaign schedules
 

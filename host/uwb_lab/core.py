@@ -102,6 +102,9 @@ def make_prior(payload: dict[str, Any], revision: int) -> Prior:
     )
 
 
+RECORD_VERSIONS = (1, 2, 3, 4)
+DGC_MAX = 7  # DGC_DECISION, the receiver's gain step, is a 3-bit index
+
 V2_DIAGNOSTIC_FIELDS: dict[str, tuple[int, int]] = {
     "ipatov_power": (0, 0xFFFFFFFF),
     "ipatov_f1": (0, 0xFFFFFFFF),
@@ -111,9 +114,13 @@ V2_DIAGNOSTIC_FIELDS: dict[str, tuple[int, int]] = {
     "ipatov_accum_count": (0, 0xFFFF),
     "cia_diag1": (0, 0xFFFFFFFF),
 }
+# v4: the receiver's gain step for the ANSWER frame. The power fields above are measured after it, so a
+# received level needs it (see derive_diagnostics).
+V4_DIAGNOSTIC_FIELDS: dict[str, tuple[int, int]] = {"ipatov_dgc": (0, DGC_MAX)}
 
 # v3: CIA diagnostics of the two frames the responder received (POLL "pl_", FINAL "fn_"), carried back
-# in the REPORT frame. A group is present completely or not at all (old responder firmware).
+# in the REPORT frame. A group is present completely or not at all (old responder firmware); from v4 on
+# it includes the gain step "dgc".
 PEER_FIELDS: dict[str, tuple[int, int]] = {
     "fp_index": (0, 0xFFFF),
     "accum": (0, 0xFFFF),
@@ -122,6 +129,7 @@ PEER_FIELDS: dict[str, tuple[int, int]] = {
     "f2": (0, 0xFFFFFFFF),
     "f3": (0, 0xFFFFFFFF),
 }
+PEER_FIELDS_V4: dict[str, tuple[int, int]] = {**PEER_FIELDS, "dgc": (0, DGC_MAX)}
 PEER_PREFIXES = ("pl_", "fn_")
 # Die temperatures in centi-degrees C (initiator, responder); optional, int16.
 TEMPERATURE_FIELDS = ("temp_init_cdeg", "temp_resp_cdeg")
@@ -130,33 +138,63 @@ TEMPERATURE_FIELDS = ("temp_init_cdeg", "temp_resp_cdeg")
 # unchanged so the range and the clock offset can be recomputed offline.
 INTERVAL_FIELDS = ("ra_dtu", "rb_dtu", "da_dtu", "db_dtu")
 
-# DW3000 User Manual 4.7.2/4.7.3 constant for a 64 MHz PRF. Assumed, not read from the radio.
+# The keys of a firmware range record, in the order the firmware writes them (replay keeps exactly these).
+RANGE_WIRE_FIELDS = (
+    "type", "v", "board", "peer", "seq", "time_ms", "raw_m", "corrected_m", "valid", "radio_revision",
+    *V2_DIAGNOSTIC_FIELDS, *V4_DIAGNOSTIC_FIELDS, *INTERVAL_FIELDS,
+    *(f"{prefix}{name}" for prefix in PEER_PREFIXES for name in PEER_FIELDS_V4),
+    *TEMPERATURE_FIELDS, "boot",
+)  # fmt: skip
+
+# Received level, DW3000 User Manual 4.7.2/4.7.3 and the Qorvo driver (deca_rsl.c):
+#   level = 10 log10(power * 2^21 / N^2) + 6 * D - A            (whole channel, "RX power")
+#   level = 10 log10((F1^2 + F2^2 + F3^2) / N^2) + 6 * D - A    (first path, F in units of 1/4)
+# N = accumulated preamble symbols, D = DGC_DECISION (the receiver's gain step, 6 dB each: power and F are
+# measured after it), A = 121.7 for a 64 MHz PRF. 2^21 is for the DW3000 C0 silicon; D0/E0 parts use 2^17.
 RX_LEVEL_OFFSET_DB = 121.7
+RX_POWER_SHIFT = 21
+DGC_STEP_DB = 6.0
+FIRST_PATH_SCALE = 4.0
 
 
 def _power_metrics(
-    count: int | None, power: int, f1: int, f2: int, f3: int, prefix: str = ""
+    count: int | None,
+    power: int,
+    f1: int,
+    f2: int,
+    f3: int,
+    dgc: int | None,
+    prefix: str = "",
 ) -> dict[str, float | None]:
+    """Levels of one reception. Without its gain step (records before v4) only the gap is known:
+    both levels carry the same unknown 6 * D, which cancels in the difference."""
+    names = (f"{prefix}rx_power_dbm", f"{prefix}fp_power_dbm", f"{prefix}fp_gap_db")
     if not count:
-        return {f"{prefix}rx_power_dbm": None, f"{prefix}fp_power_dbm": None, f"{prefix}fp_gap_db": None}
-    rx_power = None
-    fp_power = None
+        return dict.fromkeys(names)
+    rx_level = fp_level = None
     if power > 0:
-        rx_power = 10 * math.log10(power * 2**21 / count**2) - RX_LEVEL_OFFSET_DB
-    fp_energy = f1**2 + f2**2 + f3**2
+        rx_level = 10 * math.log10(power * 2**RX_POWER_SHIFT / count**2) - RX_LEVEL_OFFSET_DB
+    fp_energy = (f1**2 + f2**2 + f3**2) / FIRST_PATH_SCALE**2
     if fp_energy > 0:
-        fp_power = 10 * math.log10(fp_energy / count**2) - RX_LEVEL_OFFSET_DB
-    gap = rx_power - fp_power if rx_power is not None and fp_power is not None else None
-    return {f"{prefix}rx_power_dbm": rx_power, f"{prefix}fp_power_dbm": fp_power, f"{prefix}fp_gap_db": gap}
+        fp_level = 10 * math.log10(fp_energy / count**2) - RX_LEVEL_OFFSET_DB
+    gap = rx_level - fp_level if rx_level is not None and fp_level is not None else None
+    gain = None if dgc is None else DGC_STEP_DB * dgc
+    return {
+        names[0]: None if rx_level is None or gain is None else rx_level + gain,
+        names[1]: None if fp_level is None or gain is None else fp_level + gain,
+        names[2]: gap,
+    }
 
 
 def derive_diagnostics(sample: dict[str, Any]) -> dict[str, float | None]:
     """Derive power metrics (dB) from raw v2+ diagnostics. Raw fields are left untouched.
 
-    fp_gap_db = RX power - first-path power. A large gap means the first path is weak
-    compared to the total energy, which is the usual multipath / NLOS indicator. For v3 records the
-    same metrics are derived for the responder's receptions (``pl_`` POLL, ``fn_`` FINAL) and the
-    temperatures are converted to degrees C (``temp_init_c``, ``temp_resp_c``).
+    ``rx_power_dbm`` and ``fp_power_dbm`` are received levels and need the gain step (record v4); they are
+    None for older records. fp_gap_db = RX power - first-path power needs no gain step and is always
+    derived: a large gap means the first path is weak compared to the total energy, which is the usual
+    multipath / NLOS indicator. For v3+ records the same metrics are derived for the responder's receptions
+    (``pl_`` POLL, ``fn_`` FINAL) and the temperatures are converted to degrees C (``temp_init_c``,
+    ``temp_resp_c``).
     """
     derived = _power_metrics(
         sample.get("ipatov_accum_count"),
@@ -164,6 +202,7 @@ def derive_diagnostics(sample: dict[str, Any]) -> dict[str, float | None]:
         sample["ipatov_f1"],
         sample["ipatov_f2"],
         sample["ipatov_f3"],
+        sample.get("ipatov_dgc"),
     )
     for prefix in PEER_PREFIXES:
         if f"{prefix}accum" in sample:
@@ -174,6 +213,7 @@ def derive_diagnostics(sample: dict[str, Any]) -> dict[str, float | None]:
                     sample[f"{prefix}f1"],
                     sample[f"{prefix}f2"],
                     sample[f"{prefix}f3"],
+                    sample.get(f"{prefix}dgc"),
                     prefix,
                 )
             )
@@ -194,7 +234,7 @@ def parse_range_line(line: str) -> dict[str, Any] | None:
     if not isinstance(message, dict) or message.get("type") != "range":
         return None
     version = message.get("v")
-    if version not in (1, 2, 3):
+    if version not in RECORD_VERSIONS:
         return None
 
     try:
@@ -220,13 +260,17 @@ def parse_range_line(line: str) -> dict[str, Any] | None:
         try:
             for field, (lower, upper) in V2_DIAGNOSTIC_FIELDS.items():
                 sample[field] = _bounded_int(message[field], field, lower, upper)
+            if sample["v"] >= 4:
+                for field, (lower, upper) in V4_DIAGNOSTIC_FIELDS.items():
+                    sample[field] = _bounded_int(message[field], field, lower, upper)
         except (KeyError, TypeError, ValueError, OverflowError):
             return None
     if sample["v"] >= 3:
         try:
+            peer_fields = PEER_FIELDS_V4 if sample["v"] >= 4 else PEER_FIELDS
             for prefix in PEER_PREFIXES:
-                if any(f"{prefix}{name}" in message for name in PEER_FIELDS):
-                    for name, (lower, upper) in PEER_FIELDS.items():
+                if any(f"{prefix}{name}" in message for name in peer_fields):
+                    for name, (lower, upper) in peer_fields.items():
                         field = f"{prefix}{name}"
                         sample[field] = _bounded_int(message[field], field, lower, upper)
             for field in TEMPERATURE_FIELDS:

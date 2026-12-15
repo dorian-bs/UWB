@@ -14,6 +14,7 @@ between the boards measured, and the sensitivity of the range to each RX timesta
 from __future__ import annotations
 
 import numpy as np
+from uwb_lab.core import DGC_STEP_DB, FIRST_PATH_SCALE, RX_LEVEL_OFFSET_DB, RX_POWER_SHIFT
 
 C_AIR_M_S = 299_702_547.0  # same constant as the firmware (qorvo_port.c)
 DTU_S = 1.0 / (499.2e6 * 128)  # one DW3000 time unit
@@ -105,4 +106,31 @@ def cir_features(re, im, fp_index, first_tap) -> dict[str, np.ndarray]:
         "fp_to_peak": mag[rows, i0] / np.maximum(mag[rows, peak], 1e-12),
         "late_energy": np.where(total > 0, (energy * after).sum(axis=1) / np.maximum(total, 1e-12), np.nan),
         "noise_floor": (mag * before).sum(axis=1) / before.sum(axis=1),
+    }
+
+
+def receive_levels(count, power, f1, f2, f3, dgc=None) -> dict[str, np.ndarray]:
+    """Received levels of one reception from its raw CIA diagnostics (vectorised ``uwb_lab.core``).
+
+    ``power`` and ``F1..F3`` are measured after the receiver's digital gain control, 6 dB per step
+    (``dgc``, record v4). Returns, per sample:
+
+    - ``rx_level_db`` / ``fp_level_db``: whole-channel and first-path level *before* the gain step, in dB.
+      Always available (record v2+), but only comparable between receptions at the same gain step, for
+      example inside one condition.
+    - ``rx_power_dbm`` / ``fp_power_dbm``: received levels in dBm, ``level + 6 * dgc``; NaN without ``dgc``.
+    - ``fp_gap_db``: RX minus first-path level. The gain step cancels, so it is valid for every record.
+    """
+    count, power, f1, f2, f3 = (np.asarray(v, dtype=float) for v in (count, power, f1, f2, f3))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rx = 10 * np.log10(power * 2**RX_POWER_SHIFT / count**2) - RX_LEVEL_OFFSET_DB
+        fp = 10 * np.log10((f1**2 + f2**2 + f3**2) / FIRST_PATH_SCALE**2 / count**2) - RX_LEVEL_OFFSET_DB
+    rx, fp = np.where(np.isfinite(rx), rx, np.nan), np.where(np.isfinite(fp), fp, np.nan)
+    gain = np.full(rx.shape, np.nan) if dgc is None else DGC_STEP_DB * np.asarray(dgc, dtype=float)
+    return {
+        "rx_level_db": rx,
+        "fp_level_db": fp,
+        "rx_power_dbm": rx + gain,
+        "fp_power_dbm": fp + gain,
+        "fp_gap_db": rx - fp,
     }

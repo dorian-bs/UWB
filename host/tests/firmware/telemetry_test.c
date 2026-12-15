@@ -1,6 +1,7 @@
 #include "qorvo_telemetry.h"
 #include <assert.h>
 #include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -9,14 +10,20 @@ static qorvo_range_record_t sample_record(void)
     qorvo_range_record_t r = {
         .board = 1, .peer = 2, .seq = 229086, .time_ms = 5730394, .raw_m = 0.9791, .corrected_m = 0.9791,
         .radio_revision = 7,
-        .answer = {.fp_index = 47117, .accum_count = 459, .power = 699, .f1 = 38571, .f2 = 43546, .f3 = 25252},
+        .answer = {.fp_index = 47117, .accum_count = 459, .power = 699, .f1 = 38571, .f2 = 43546, .f3 = 25252, .dgc = 3},
         .cia_diag1 = 535487241, .ra_dtu = 83190451, .rb_dtu = 186639636, .da_dtu = 83189822, .db_dtu = 186639693,
         .has_peer = true,
-        .poll = {.fp_index = 47301, .accum_count = 459, .power = 712, .f1 = 40001, .f2 = 44002, .f3 = 26003},
-        .fin = {.fp_index = 47822, .accum_count = 460, .power = 4000000001U, .f1 = 70000, .f2 = 1, .f3 = 0},
+        .poll = {.fp_index = 47301, .accum_count = 459, .power = 712, .f1 = 40001, .f2 = 44002, .f3 = 26003, .dgc = 2},
+        .fin = {.fp_index = 47822, .accum_count = 460, .power = 4000000001U, .f1 = 70000, .f2 = 1, .f3 = 0, .dgc = 7},
         .temp_init_cdeg = 3412, .temp_resp_cdeg = -250, .boot_id = 0x0badf00dU,
     };
     return r;
+}
+
+static bool same_rxq(const qorvo_rxq_t *a, const qorvo_rxq_t *b) /* field by field: the struct has padding */
+{
+    return a->fp_index == b->fp_index && a->accum_count == b->accum_count && a->power == b->power &&
+           a->f1 == b->f1 && a->f2 == b->f2 && a->f3 == b->f3 && a->dgc == b->dgc;
 }
 
 static void test_report_extension_roundtrip(void)
@@ -30,9 +37,16 @@ static void test_report_extension_roundtrip(void)
     assert(wire[0] == QORVO_REPORT_EXT_VERSION);
     assert(qorvo_report_ext_unpack(wire, sizeof(wire), &out));
     assert(out.temp_cdeg == -250);
-    assert(memcmp(&out.poll, &in.poll, sizeof(in.poll)) == 0);
-    assert(memcmp(&out.fin, &in.fin, sizeof(in.fin)) == 0);
+    assert(same_rxq(&out.poll, &in.poll));
+    assert(same_rxq(&out.fin, &in.fin));
+    assert(out.poll.dgc == 2 && out.fin.dgc == 7); /* the gain step of each reception survives the wire */
+    assert(wire[3 + QORVO_RXQ_WIRE_LEN - 1] == 2 && wire[QORVO_REPORT_EXT_LEN - 1] == 7);
     assert(!qorvo_report_ext_unpack(wire, QORVO_REPORT_EXT_LEN - 1, &out)); /* truncated frame */
+    wire[QORVO_REPORT_EXT_LEN - 1] = 8;
+    assert(!qorvo_report_ext_unpack(wire, sizeof(wire), &out)); /* gain step out of range */
+    wire[QORVO_REPORT_EXT_LEN - 1] = 7;
+    wire[0] = 1;
+    assert(!qorvo_report_ext_unpack(wire, sizeof(wire), &out)); /* the previous extension layout */
     wire[0] = 9;
     assert(!qorvo_report_ext_unpack(wire, sizeof(wire), &out)); /* unknown extension version */
 }
@@ -56,7 +70,9 @@ static void test_range_json_shape_and_limits(void)
     int n = qorvo_format_range_json(buf, sizeof(buf), &r);
     assert(n > 0 && (size_t)n == strlen(buf));
     assert(buf[0] == '{' && buf[n - 3] == '}' && buf[n - 2] == '\r' && buf[n - 1] == '\n');
-    assert(strstr(buf, "\"v\":3"));
+    assert(strstr(buf, "\"v\":4"));
+    assert(strstr(buf, "\"ipatov_accum_count\":459,\"ipatov_dgc\":3,\"cia_diag1\""));
+    assert(strstr(buf, "\"pl_dgc\":2") && strstr(buf, "\"fn_dgc\":7"));
     assert(strstr(buf, "\"pl_fp_index\":47301"));
     assert(strstr(buf, "\"fn_power\":4000000001"));
     assert(strstr(buf, "\"temp_init_cdeg\":3412,\"temp_resp_cdeg\":-250"));

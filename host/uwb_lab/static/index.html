@@ -67,11 +67,11 @@
         </div>
         <div class="metric-tile">
           <dd class="metric-value"><strong id="rx-power-value">--</strong><span class="metric-unit">dBm</span></dd>
-          <dt>RX power</dt>
+          <dt title="Received signal power, corrected for the receiver's gain step. Needs record v4 firmware: blank (--) for older firmware, whose RX - first-path gap is still shown.">RX power</dt>
         </div>
         <div class="metric-tile">
           <dd class="metric-value"><strong id="fp-gap-value">--</strong><span class="metric-unit">dB</span></dd>
-          <dt title="RX power minus first-path power. Higher means a weaker direct path (multipath / NLOS).">RX - first-path gap</dt>
+          <dt title="RX power minus first-path power (the gain step cancels, so it works for every record version). Higher means a weaker direct path (multipath / NLOS).">RX - first-path gap</dt>
         </div>
         <div class="metric-tile">
           <dd class="metric-value"><strong id="yield-value">--</strong><span id="yield-unit" class="metric-unit">Hz</span></dd>

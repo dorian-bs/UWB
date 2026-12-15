@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from .core import derive_diagnostics
 from .experiments import sample_yield_pct
 from .radio import TX_POWER_PRESETS
 
@@ -36,7 +37,8 @@ METRICS = [
     {"key": "yield_pct", "label": "Yield", "unit": "%", "kind": "linear", "better": "high",
      "hint": "Recorded samples over the samples expected at the configured rate."},
     {"key": "rx_power_dbm", "label": "RX power", "unit": "dBm", "kind": "linear", "better": None,
-     "hint": "Mean received signal power: the link budget the setting leaves."},
+     "hint": "Mean received signal power, gain-step corrected: the link budget the setting leaves. "
+             "Needs record v4; blank for earlier recordings."},
 ]  # fmt: skip
 METRIC_KIND = {metric["key"]: metric["kind"] for metric in METRICS}
 
@@ -115,7 +117,8 @@ def _read_run(path: Path, field: str) -> dict[str, Any]:
     """Residuals of the valid samples of one run, in stretches, plus the mean diagnostics.
 
     A stretch ends where the initiator or the expected distance changes: their offsets are not comparable.
-    A half-written last line (a run still being recorded) is skipped.
+    A half-written last line (a run still being recorded) is skipped. The diagnostics are derived again from
+    the raw fields: the derived values stored in recordings made before record v4 are wrong.
     """
     stretches: list[list[float]] = []
     diagnostics: dict[str, list[float]] = {"rx_power_dbm": [], "fp_gap_db": []}
@@ -138,9 +141,13 @@ def _read_run(path: Path, field: str) -> dict[str, Any]:
                 state = key
             stretches[-1].append(value - expected)
             expected_values.add(expected)
+            try:
+                derived = derive_diagnostics(sample)
+            except (KeyError, TypeError):  # record v1 carries no diagnostics
+                continue
             for name, values in diagnostics.items():
-                reading = sample.get(name)
-                if isinstance(reading, (int, float)) and math.isfinite(reading):
+                reading = derived.get(name)
+                if reading is not None and math.isfinite(reading):
                     values.append(reading)
     return {"stretches": stretches, "diagnostics": diagnostics, "expected": expected_values}
 

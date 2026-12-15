@@ -10,48 +10,65 @@ The host ignores lines it cannot parse and counts malformed JSON-like lines. Emi
 `parse_range_line()` in `host/uwb_lab/core.py`.
 
 ```json
-{"type":"range","v":3,"board":1,"peer":2,"seq":42,"time_ms":41000,"raw_m":2.1234,"corrected_m":2.1012,"valid":true,"radio_revision":5,"ipatov_power":123456,"ipatov_f1":1000,"ipatov_f2":2000,"ipatov_f3":3000,"ipatov_fp_index":512,"ipatov_accum_count":128,"cia_diag1":42,"ra_dtu":1000000,"rb_dtu":1100000,"da_dtu":900000,"db_dtu":950000,"pl_fp_index":47301,"pl_accum":459,"pl_power":712,"pl_f1":40001,"pl_f2":44002,"pl_f3":26003,"fn_fp_index":47822,"fn_accum":460,"fn_power":700,"fn_f1":39000,"fn_f2":43000,"fn_f3":25000,"temp_init_cdeg":3412,"temp_resp_cdeg":3560,"boot":"0badf00d"}
+{"type":"range","v":4,"board":1,"peer":2,"seq":42,"time_ms":41000,"raw_m":2.1234,"corrected_m":2.1012,"valid":true,"radio_revision":5,"ipatov_power":123456,"ipatov_f1":1000,"ipatov_f2":2000,"ipatov_f3":3000,"ipatov_fp_index":512,"ipatov_accum_count":128,"ipatov_dgc":3,"cia_diag1":42,"ra_dtu":1000000,"rb_dtu":1100000,"da_dtu":900000,"db_dtu":950000,"pl_fp_index":47301,"pl_accum":459,"pl_power":712,"pl_f1":40001,"pl_f2":44002,"pl_f3":26003,"pl_dgc":2,"fn_fp_index":47822,"fn_accum":460,"fn_power":700,"fn_f1":39000,"fn_f2":43000,"fn_f3":25000,"fn_dgc":3,"temp_init_cdeg":3412,"temp_resp_cdeg":3560,"boot":"0badf00d"}
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `v` | Schema version. 1 (core fields only) and 2 (adds the diagnostics) are still accepted; 3 adds the responder's data, temperatures and boot id |
+| `v` | Schema version. 1 (core fields only), 2 (adds the diagnostics) and 3 (adds the responder's data, temperatures and boot id) are still accepted; 4 adds the receiver gain step of every reception |
 | `board`, `peer` | Initiator and responder IDs |
 | `seq`, `time_ms` | Initiator sequence counter and device time (ms). Each initiator has its own clock/`seq` |
 | `raw_m`, `corrected_m` | Metres. `raw_m` is never overwritten |
 | `valid` | Exchange completed |
 | `radio_revision` | uint32 identifying the active radio configuration; resets on boot |
-| `ipatov_*`, `cia_diag1` | DW3000 CIA diagnostics, taken from the ANSWER frame (the only measured frame the initiator receives) |
+| `ipatov_*`, `cia_diag1` | DW3000 CIA diagnostics, taken from the ANSWER frame (the only measured frame the initiator receives). `ipatov_f1..f3` have two fractional bits |
+| `ipatov_dgc` (v4) | `DGC_DECISION` (0–7, `dwt_get_dgcdecision()`) of that reception: the receiver's gain step, 6 dB each. `ipatov_power` and `f1..f3` are measured *after* it, so a received level needs it (see below). Required from v4 on |
 | `ra_dtu`, `rb_dtu`, `da_dtu`, `db_dtu` | DS-TWR round-trip (Ra, Rb) and reply (Da, Db) intervals in DTU (optional). `ToF = (Ra·Rb − Da·Db)/(Ra+Rb+Da+Db)` recomputes the range offline |
-| `pl_*`, `fn_*` (v3) | The **responder's** CIA diagnostics of the two frames it received, POLL (`pl_`) and FINAL (`fn_`): `fp_index`, `accum` (= accumulated symbols), `power`, `f1`, `f2`, `f3`, same meaning as the `ipatov_*` fields. Carried back in the REPORT frame. A group is complete or absent (responder on older firmware) |
+| `pl_*`, `fn_*` (v3) | The **responder's** CIA diagnostics of the two frames it received, POLL (`pl_`) and FINAL (`fn_`): `fp_index`, `accum` (= accumulated symbols), `power`, `f1`, `f2`, `f3`, and from v4 `dgc`, same meaning as the `ipatov_*` fields. Carried back in the REPORT frame. A group is complete or absent (responder on older firmware) |
 | `temp_init_cdeg`, `temp_resp_cdeg` (v3) | DW3000 die temperature of the initiator / responder in centi-degrees C (int16, OTP-calibrated, a few °C absolute accuracy, much better relative). Read at most once per second while the radio is idle; absent when unavailable |
 | `boot` (v3) | 8 hex digits, identifies the emitting board's boot. Mixed from the chip UID and timing noise at the first host command (or the first range record); changes on every reset, never 0 |
 
-The host validates bounded, finite values and adds a UTC timestamp. For v2 it derives (raw fields untouched),
-with `N = ipatov_accum_count`:
+The host validates bounded, finite values and adds a UTC timestamp, then derives (raw fields untouched) the
+metrics below and, from v3, `temp_init_c` / `temp_resp_c` (°C).
 
-- `rx_power_dbm = 10·log10(ipatov_power·2^21 / N²) − 121.7`
-- `fp_power_dbm = 10·log10((f1²+f2²+f3²) / N²) − 121.7`
-- `fp_gap_db = rx_power_dbm − fp_power_dbm`. Growing gap = weak direct path (rule of thumb: >6 dB suspicious, >10 dB likely NLOS)
+### Derived power metrics
 
-121.7 dB is the manual's constant for 64 MHz PRF, assumed not read; compare values relatively. For v3 the same
-three metrics are derived per responder reception (`pl_rx_power_dbm`, `fn_fp_gap_db`, …) and
-`temp_init_c` / `temp_resp_c` (°C) are added.
+With `N = ipatov_accum_count` (responder receptions: `pl_accum`, `fn_accum`) and `D` the gain step of that reception
+(`ipatov_dgc`, `pl_dgc`, `fn_dgc`), after Qorvo's `deca_rsl.c` and the DW3000 manual, 4.7.2 / 4.7.3:
+
+- `rx_power_dbm = 10·log10(ipatov_power·2^21 / N²) + 6·D − 121.7`
+- `fp_power_dbm = 10·log10(((f1² + f2² + f3²) / 16) / N²) + 6·D − 121.7` (`f1..f3` carry two fractional bits, hence `/ 16`)
+- `fp_gap_db = rx_power_dbm − fp_power_dbm`. Growing gap = weak direct path (rule of thumb: >6 dB suspicious, >10 dB likely NLOS). It is
+  positive: the first path cannot hold more energy than the whole channel
+
+The `6·D` term matters: with digital gain control (on for 64 MHz PRF) the receiver raises its gain by 6 dB per step
+as the signal weakens and the registers are read after that gain, so without `D` the level barely changes when the
+received signal does (a −12 dB TX power change moved it by a few tenths of a dB). `D` cancels in the gap, so the gap
+is derived for every record version; **`rx_power_dbm` and `fp_power_dbm` need v4 and are `None` for older records**.
+Constants not read from the radio: `121.7` is the manual's value for 64 MHz PRF; `2^21` is for the DW3000 C0 silicon
+(D0/E0 parts such as the DW3110 use `2^17`, 12 dB less). Treat absolute levels as ±a few dB and compare them
+relatively.
+
+Recordings made before v4 store `rx_power_dbm`, `fp_power_dbm` and `fp_gap_db` computed without `D` and with the first path
+12 dB too high (so the stored gap is negative). They are never used: the sweep analysis and the notebooks derive the
+levels again from the raw fields. The notebooks add, per reception, `rx_level_db` / `fp_level_db` (the same levels
+*before* the gain step, defined for every record, comparable only between receptions at the same gain step, for
+example within one condition) next to the absolute `rx_power_dbm` / `fp_power_dbm` (NaN without `D`).
 
 ### REPORT frame extension (responder → initiator)
 
-The REPORT frame carries the responder's three timestamps (payload bytes 15–29) followed by a 43-byte extension
-(little endian): `[30]` extension version (1), `[31..32]` responder die temperature (int16 centi-degrees C, `0x8000` =
-unavailable), `[33..52]` POLL reception, `[53..72]` FINAL reception, each `fp_index u16, accum_count u16, power u32,
-f1 u32, f2 u32, f3 u32`. The payload is 73 bytes (frame 75 with CRC). **Both boards must run the same firmware**: a
-REPORT of another length is ignored as an unknown frame, so a mixed pair measures nothing. Packing and the range
+The REPORT frame carries the responder's three timestamps (payload bytes 15–29) followed by a 45-byte extension
+(little endian): `[30]` extension version (2), `[31..32]` responder die temperature (int16 centi-degrees C, `0x8000` =
+unavailable), `[33..53]` POLL reception, `[54..74]` FINAL reception, each `fp_index u16, accum_count u16, power u32,
+f1 u32, f2 u32, f3 u32, dgc u8` (`dgc` ≤ 7, larger values reject the extension). The payload is 75 bytes (frame 77 with CRC). **Flash both boards with the same firmware**: an
+extension of another version is skipped (the range still counts), so a mixed pair records no responder diagnostics. Packing and the range
 record formatter are in `qorvo_telemetry.c` (compiled and tested natively; the host parser is tested against its output).
 
 The responder reads the POLL diagnostics right after it has scheduled the ANSWER (so the delayed TX is unaffected) and
 the FINAL diagnostics before building the REPORT; the temperature is read between the REPORT and the next reception
 (initiator: before each POLL), the only moments the radio is idle.
 
-Lines are up to ~700 bytes, so `QORVO_LOG_LINE_MAX` is 1024 and JSON lines use a static format buffer (the MCU
+Lines are up to ~750 bytes, so `QORVO_LOG_LINE_MAX` is 1024 and JSON lines use a static format buffer (the MCU
 stack is 1 KB). At 115200 baud the UART/ESP32 path carries about 14 records/s (was about 25); USB is unaffected.
 
 ### CIR window line (optional, initiator)

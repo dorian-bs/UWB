@@ -95,10 +95,12 @@ about is safe (it is ignored); removing or renaming one is not.
 - Ranging runs at ~1 Hz. That is a bring-up value, not a research target — raising it is a real
   task with its own measurement, not a constant to tweak.
 - The TX/initiator board is the only one that emits range telemetry.
-- Record v3 (responder diagnostics, die temperatures, boot id, optional CIR windows, firmware build id in the
-  control ACK) is implemented and tested natively but **not yet run on the boards**: validate with E0 in
-  `docs/NOISE_CAMPAIGN.md` before trusting it. Radio revisions reset on boot, so restart a recording after
-  rebooting a board (`boot_changes` in `/api/status` tells).
+- Record v4 (v3's responder diagnostics, die temperatures, boot id, optional CIR windows and firmware build id in
+  the control ACK, plus the receiver gain step `*_dgc` of every reception) is implemented and tested natively but
+  **not yet run on the boards**: reflash both boards and validate with E0 in `docs/NOISE_CAMPAIGN.md` before trusting
+  it. Recordings up to 15 Dec 2026 are v3 or older: they have no gain step, so no absolute `rx_power_dbm` /
+  `fp_power_dbm` (the values stored in them are wrong; the gap `fp_gap_db` is fine and is derived again). Radio
+  revisions reset on boot, so restart a recording after rebooting a board (`boot_changes` in `/api/status` tells).
 - The ESP32 bridge accepts a single unauthenticated TCP client. Fine for a trusted lab network,
   deliberately not hardened.
 - Priors are in-memory and reset when the host restarts.

@@ -11,7 +11,7 @@ robot control, learned models on the MCU.
 
 | Term | Meaning |
 | --- | --- |
-| Initiator / responder | Starts an exchange and computes the range / answers. Only the initiator emits range telemetry; since record v3 it includes the responder's diagnostics and temperature, carried in the REPORT frame |
+| Initiator / responder | Starts an exchange and computes the range / answers. Only the initiator emits range telemetry; since record v3 it includes the responder's diagnostics and temperature, carried in the REPORT frame; v4 adds the receiver gain step of every reception |
 | Direction | `forward` while the board that booted as initiator still initiates, else `reverse` |
 | Raw / corrected range | `raw_m` is the DS-TWR result, never overwritten. `corrected_m` is the firmware's range after its configured correction |
 | Prior | Operator-supplied expected distance (or two positions) with uncertainty and a revision ID. Not ground truth |
@@ -103,7 +103,7 @@ Preferences live in `localStorage` with versioned keys (e.g. `uwb-lab-live-acf-v
 | Path | Purpose |
 | --- | --- |
 | `ThirdParty/qorvo_dw3/platform/qorvo_port.c` | **Main file.** Radio config, DS-TWR state machine (POLL/ANSWER/FINAL/REPORT), range maths, TX scheduling (DWT cycle counter, jitter), antenna delays, IRQ callbacks, link watchdog, diag counters, JSON range output |
-| `…/platform/qorvo_telemetry.c/.h` | Pure formatting with no HAL, tested natively: REPORT extension pack/unpack, v3 range record and CIR window JSON, boot-id mixing, temperature conversion |
+| `…/platform/qorvo_telemetry.c/.h` | Pure formatting with no HAL, tested natively: REPORT extension pack/unpack, v4 range record and CIR window JSON, boot-id mixing, temperature conversion |
 | `…/platform/qorvo_control.c/.h`, `qorvo_usb_control.c` | `UWB <id> …` command parsing and ACKs incl. `boot`/`fw` identity and the `CIR` command (parsed in the main loop, not in USB callbacks) |
 | `…/platform/qorvo_radio_control.c/.h` | Radio state struct, preamble/PAC/SFD/PG-delay derivation |
 | `…/platform/qorvo_settings.c` | Persist radio settings in flash sector 11 (0x080E0000, magic + checksum) |
@@ -142,7 +142,7 @@ Run with `make test`. Fully hardware-free.
 | `test_uwbnoise.py`, `test_loss_probe.py` | Notebook package (loader on a synthetic batch, physics, statistics, phase model, first-path phase tables and locks, contrasts, schedules), probe summaries |
 | `display.test.cjs`, `experiment_analysis.test.cjs` (run by `test_display.py`) | Browser logic under Node's built-in runner |
 | `test_firmware_control.py` + `firmware/*.c`, `firmware/stubs/` | Compile and run real firmware control/log/radio/telemetry code natively; syntax-check `qorvo_port.c` (skipped without a C compiler) |
-| `test_telemetry_v3.py` | Record v3 parsing and bounds, derived responder metrics, CIR lines and `cir.ndjson`, reboot detection, and lines written by the firmware formatter parsed by the host parser |
+| `test_telemetry_v3.py` | Records v3/v4: parsing and bounds, gain steps, derived power metrics, CIR lines and `cir.ndjson`, reboot detection, and lines written by the firmware formatter parsed by the host parser |
 
 `conftest.py` provides a `client` fixture with a fresh `Runtime` in a temp dir and puts `notebooks/` on the import path.
 
@@ -171,7 +171,7 @@ the notebooks import directly (their working directory is `notebooks/`). Install
 | `01_session_explorer` | One batch / run: time series, direction segments, distribution, ACF, PSD, diagnostics over time |
 | `02_noise_anatomy` | Per condition: unit summaries, distribution families, dependence, spectra, Allan deviation, drift and transients, variance components |
 | `03_error_mechanisms` | DS-TWR timing, crystal offset, die temperature (v3), first-path sub-tap phase curve (cross-validated), joint three-reception phase model (v3), phase dynamics, diagnostics, outliers, raw CIR windows |
-| `03a_first_path_phase` | The first-path phase error in depth: phase inside the timestamps, pixel-locking bias read from the phase histogram, the locks between the three receptions (why the curve changes with crystal offset and distance), ground-truth-free correction (stored / causal), what is left, live recipe |
+| `03a_first_path_phase` | The first-path error of the three receptions in depth (v3 records): the logged phases against the timestamps, pixel-locking bias read from the phase histogram (one table per receiving board) and the locks between the receptions, the leading-edge shape model (F1–F3 ratios and first-path gap, one function per receiving board summed with the range weights), held-out comparison of all corrections by configuration, live recipe |
 | `04_condition_effects` | A/A floor, matched contrasts per factor with cluster tests and Holm, forest plot, confounding check, ad-hoc comparator |
 | `05_response_curves` | Laws along a swept factor: bias(x), σ(x), path loss, phase curve vs x, leave-one-level-out (synthetic dry run when not yet swept) |
 | `06_noise_models` | Leave-one-batch-out scoreboard, calibration, conditional + generative simulators, versioned JSON export |
@@ -179,13 +179,13 @@ the notebooks import directly (their working directory is `notebooks/`). Install
 
 | Module (`notebooks/uwbnoise/`) | Purpose | Key contents |
 | --- | --- | --- |
-| `data.py` | Batches → runs → samples; labels from defaults, `key=value` tags in batch name/notes, and `notebooks/conditions.csv` (seeded, never overwritten); per-run cache in `notebooks/.cache/` (ignored); `UWB_EXPERIMENTS` / `UWB_CONDITIONS_CSV` redirect it to a copy of the data | `load`, `load_checked`, `load_batches`, `load_samples`, `load_cir`, `run_quality`, `varying_factors`, `Dataset.units`, `RIGS` |
-| `physics.py` | DS-TWR constants and per-sample timing, CIR window features | `range_m`, `clock_offset_ppm`, `rx_timestamp_weights`, `fp_phase`, `cir_features` |
+| `data.py` | Batches → runs → samples; labels from defaults, `key=value` tags in batch name/notes, and `notebooks/conditions.csv` (seeded, never overwritten); levels derived from the raw CIA fields (never the values stored in recordings); per-run cache in `notebooks/.cache/` (ignored); `UWB_EXPERIMENTS` / `UWB_CONDITIONS_CSV` redirect it to a copy of the data | `load`, `load_checked`, `load_batches`, `load_samples`, `load_cir`, `run_quality`, `varying_factors`, `Dataset.units`, `RIGS` |
+| `physics.py` | DS-TWR constants and per-sample timing, received levels (vectorised copy of `uwb_lab.core`'s power metrics), CIR window features | `range_m`, `clock_offset_ppm`, `rx_timestamp_weights`, `fp_phase`, `receive_levels`, `cir_features` |
 | `stats.py` | Unit-level (cluster) statistics, temporal structure, spectra, distribution families | `cluster_permutation_test`, `compare_datasets`, `variance_components`, `welch_psd`, `binned_stats`, `allan_deviation` |
 | `effects.py` | Conditions, A/A floor, matched contrasts, credibility | `condition_key` (`ABBREV`), `aa_floor`, `contrasts`, `effects_table`, `readjust` |
 | `models.py` | Noise models (harmonic phase terms, diagnostics, batch offset τ), scoreboard, samplers, export | `ParametricModel`, `LookupModel`, `ReceiverPhaseModel`, `scoreboard`, `out_of_fold`, `add_phase_corrected`, `add_phase_corrected_full`, `simulate_from_frames`, `simulate_phase_walk`, `save_model` |
-| `phase.py` | First-path phase: the three reception phases from the intervals, implied bias tables from the phase histogram, three-reception range term, causal running version, locks / scans, held-out information tests | `phase_bins`, `implied_bias_taps`, `PixelLock`, `add_equalised`, `online_term_by_unit`, `lock_residual`, `lock_scan`, `scale_check`, `heldout_sigma` |
-| `phase_plots.py` | The figures of notebook 03a | `anatomy`, `occupancy_vs_bias`, `locks`, `composite`, `lock_map`, `amplitude_scan`, `ladder` |
+| `phase.py` | First-path error per reception: logged phases, implied bias tables from the phase histogram, three-reception phase term, locks between the receptions, leading-edge shape model, held-out comparison | `phase_bins`, `implied_bias_taps`, `PixelLock`, `add_equalised`, `lock_residual`, `scale_check`, `edge_features`, `EdgeModel`, `add_edge_corrected`, `heldout_sigma` |
+| `phase_plots.py` | The figures of notebook 03a | `timestamp_offsets`, `pixel_locking`, `locks`, `edge_anatomy`, `sigma_bars`, `config_grid` |
 | `plots.py` | Shared matplotlib figures, fixed categorical palette | `timeseries`, `acf_panel`, `psd_panel`, `allan_panel`, `binned_curve`, `forest`, `compare_panel` |
 | `design.py` | Power analysis, randomised block schedules, synthetic dry-run sweeps | `nested_sds`, `mde_grid`, `schedule`, `synthetic_sweep` |
 
@@ -200,7 +200,7 @@ The data campaign these notebooks are built for is in [NOISE_CAMPAIGN.md](NOISE_
 | Add a field to the range record | `qorvo_port.c` (JSON printf) → `core.py` `parse_range_line` → `REFERENCE.md` → fixtures/tests; bump `v` if breaking |
 | Add a derived per-sample value (host-side) | `core.py` (`derive_diagnostics`/`LabState`) → series in `app.js` `SERIES` → test |
 | New experimental factor (offline analysis) | Nothing in code: type `key=value` in the batch notes (or add a column to `notebooks/conditions.csv`); it appears in `data.varying_factors` and notebooks 04/05 |
-| Change the first-path-phase correction (tables, scale, causal window) | `notebooks/uwbnoise/phase.py` (`PixelLock`, `online_term_m`) → `host/tests/test_uwbnoise.py` → `03a` §5 |
+| Change the first-path correction (phase tables, edge shape model) | `notebooks/uwbnoise/phase.py` (`PixelLock`, `EdgeModel`) → `host/tests/test_uwbnoise.py` → `03a` §4 |
 | New analysis statistic / model | `notebooks/uwbnoise/stats.py` or `models.py` → `host/tests/test_uwbnoise.py` → call it from a notebook |
 | New radio parameter | `qorvo_radio_control.*`, `qorvo_control.c` (command), `qorvo_settings.c` (persist) → `radio.py` `RadioConfig`/`device_values` → `app.js` + `index.html` → `test_radio.py`, firmware tests |
 | New USB command | `qorvo_control.c` + `qorvo_port.c` → `SerialBoard.command` in `radio.py` → `REFERENCE.md` |

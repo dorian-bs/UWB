@@ -83,7 +83,7 @@ prior changes, is centred on its own mean for the within-run figures.
 | RMSE, bias | total error against the prior, and its mean (signed) |
 | Run-to-run | standard deviation of the per-run mean residual: repeatability of the bias (needs ≥ 2 runs) |
 | Outliers | share of readings beyond 5 robust σ (1.4826 × MAD) from their stretch median |
-| Yield, RX power | recorded over expected samples; mean received power |
+| Yield, RX power | recorded over expected samples; mean received power (record v4, blank before) |
 
 Combinations whose ranking value differs from the best by less than 1.96 × the combined relative standard error
 (≈ 1/√(2·ESS), for the σ-type metrics) are shown as tied. The *main effect* of a setting is the share of the
@@ -107,7 +107,7 @@ RF limits. Settings apply to both boards and are volatile except for the flash-s
 
 **Rate.** Controls when the initiator starts an exchange; a distance exists only after a complete exchange.
 Measured on USB: 100 % exchange success and ≥97 % yield down to 20 ms; 15 ms 96 %, 10 ms 85 % (period stretch, not
-lost exchanges). ESP32/UART is complete only to ~20 Hz (≈ 14 Hz with the ~700-byte v3 records). Preamble length does not change the achievable rate
+lost exchanges). ESP32/UART is complete only to ~20 Hz (≈ 14 Hz with the ~750-byte v4 records). Preamble length does not change the achievable rate
 (20 and 50 Hz gave 95–100 % for every preamble). Higher rates resolve faster change but add airtime/logging load and
 give correlated rather than independent samples. *Observed rate* = `(n−1)/(last−first arrival)` over the latest ≤100
 arrivals within 30 s; shown beside the requested rate; windows restart on any radio change. It is a host-arrival
@@ -137,7 +137,7 @@ presets repeat one byte, taken from the driver's channel-9 table at indices 0, 1
 | Nominal | 0 dB | −3 | −6 | −9 | −12 | −15 | −18 |
 
 Relative and nominal, **not calibrated dBm** (the driver also switches PLL bias at low indices, which this write
-doesn't). A larger hex value does not reliably mean more power. Check actual level with `rx_power_dbm`. A board on
+doesn't). A larger hex value does not reliably mean more power. Check the actual level with `rx_power_dbm` (record v4: it includes the receiver's gain step; before that it could not follow TX power). A board on
 another value (e.g. firmware default `0xA0A0A0A0`) shows an empty selection. Too much received power can saturate the
 receiver and bias range; a reliable link can still give wrong distances. Don't sweep arbitrary register values.
 
@@ -148,6 +148,8 @@ receiver and bias range; a reliable link can still give wrong distances. Don't s
 | Raw / corrected range | DS-TWR distance before / after the firmware correction (equal when none is active) |
 | Expected | Operator prior, not a measurement |
 | Residual | `corrected − expected` |
+| RX power / first-path power | Received levels in dBm, corrected for the receiver's gain step (record v4; `--` for older firmware). Absolute to a few dB at best: compare relatively |
+| RX − first-path gap | `RX power − first-path power`, always ≥ 0, valid for every record version. Larger = weaker direct path (multipath / NLOS) |
 | Rolling bias / spread | Mean / population std of the latest **20** residuals (a count, not a time: ~20 s at 1 Hz, ~2 s at 10 Hz). Prior changes reset it; radio changes don't, so mix configurations for 20 samples |
 
 Low spread with a large residual is precise but inaccurate. Display rounding to 1 mm does not imply mm accuracy.

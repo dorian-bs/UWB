@@ -88,15 +88,29 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(sample["v"], 2)
         self.assertEqual(sample["ipatov_power"], 123456)
 
-    def test_derives_power_diagnostics_without_touching_raw_fields(self) -> None:
+    def test_without_the_gain_step_only_the_gap_is_known(self) -> None:
         state = LabState()
         sample = state.add_line(VALID_LINE_V2)
-        # 10*log10(123456 * 2^21 / 128^2) - 121.7 and 10*log10((1e6+4e6+9e6) / 128^2) - 121.7
-        self.assertAlmostEqual(sample["rx_power_dbm"], -49.71, places=1)
-        self.assertAlmostEqual(sample["fp_power_dbm"], -92.38, places=1)
-        self.assertAlmostEqual(sample["fp_gap_db"], sample["rx_power_dbm"] - sample["fp_power_dbm"])
+        # The registers are measured after the receiver's gain control (6 dB per step, DGC_DECISION); an
+        # older record does not carry it, so no absolute level, but the gap needs none (it cancels).
+        # rx: 10*log10(123456 * 2^21 / 128^2) - 121.7 = -49.71
+        # first path: F has two fractional bits: 10*log10((1e6 + 4e6 + 9e6) / 16 / 128^2) - 121.7 = -104.42
+        self.assertIsNone(sample["rx_power_dbm"])
+        self.assertIsNone(sample["fp_power_dbm"])
+        self.assertAlmostEqual(sample["fp_gap_db"], 54.71, places=1)
         self.assertEqual(sample["ipatov_power"], 123456)
-        self.assertNotIn("rx_power_dbm", state.add_line(VALID_LINE))
+        self.assertNotIn("fp_gap_db", state.add_line(VALID_LINE))
+
+    def test_levels_add_back_six_db_per_gain_step(self) -> None:
+        line = json.loads(VALID_LINE_V2)
+        line.update(v=4, ipatov_dgc=2)
+        sample = LabState().add_line(json.dumps(line))
+        self.assertAlmostEqual(sample["rx_power_dbm"], -49.71 + 12, places=1)
+        self.assertAlmostEqual(sample["fp_power_dbm"], -104.42 + 12, places=1)
+        self.assertAlmostEqual(sample["fp_gap_db"], 54.71, places=1)  # independent of the gain step
+        self.assertEqual(sample["ipatov_dgc"], 2)
+        line["ipatov_dgc"] = 0
+        self.assertAlmostEqual(LabState().add_line(json.dumps(line))["rx_power_dbm"], -49.71, places=1)
 
     def test_power_diagnostics_are_none_for_empty_accumulator(self) -> None:
         line = json.loads(VALID_LINE_V2)
@@ -112,6 +126,15 @@ class CoreTests(unittest.TestCase):
         wrong_type = json.loads(VALID_LINE_V2)
         wrong_type["ipatov_power"] = -1
         self.assertIsNone(parse_range_line(json.dumps(wrong_type)))
+
+    def test_v4_requires_a_gain_step_within_range(self) -> None:
+        line = json.loads(VALID_LINE_V2)
+        line["v"] = 4
+        self.assertIsNone(parse_range_line(json.dumps(line)))  # no ipatov_dgc
+        for bad in (-1, 8, 1.5, "3"):
+            self.assertIsNone(parse_range_line(json.dumps({**line, "ipatov_dgc": bad})))
+        self.assertEqual(parse_range_line(json.dumps({**line, "ipatov_dgc": 7}))["ipatov_dgc"], 7)
+        self.assertIsNone(parse_range_line(json.dumps({**line, "v": 5, "ipatov_dgc": 1})))
 
     def test_position_prior_and_live_residual(self) -> None:
         state = LabState()

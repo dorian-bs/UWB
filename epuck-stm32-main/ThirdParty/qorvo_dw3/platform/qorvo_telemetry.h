@@ -7,7 +7,7 @@
  *
  *  - REPORT extension: the responder's CIA diagnostics of the two frames it received (POLL and
  *    FINAL) plus its die temperature, appended to the REPORT payload.
- *  - range record (v3): one JSON line per exchange, written on the initiator.
+ *  - range record (v4): one JSON line per exchange, written on the initiator.
  *  - CIR window: an occasional JSON line with raw accumulator samples around the first path.
  *  - boot id: a per-boot 32-bit identifier, mixed from the chip UID and timing entropy.
  */
@@ -16,28 +16,33 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define QORVO_RECORD_VERSION     3U
+#define QORVO_RECORD_VERSION     4U
 #define QORVO_TEMP_UNAVAILABLE   INT16_MIN
 #define QORVO_CIR_WINDOW         32U /* complex samples per CIR line */
 #define QORVO_CIR_PRE_TAPS       8U  /* taps before the first path inside the window */
 
-/* CIA diagnostics of one received frame (fields of dwt_rxdiag_t, Ipatov sequence). */
+/* CIA diagnostics of one received frame (fields of dwt_rxdiag_t, Ipatov sequence) and the receiver's
+ * gain step. power, f1..f3 are measured after the digital gain control (DGC), so they only become a
+ * received level once 6 dB x dgc is added back (docs/REFERENCE.md, "Derived power metrics"). */
 typedef struct {
     uint16_t fp_index;     /* first path, 10.6 fixed point: tap = fp_index >> 6 */
     uint16_t accum_count;  /* accumulated preamble symbols */
     uint32_t power;
-    uint32_t f1;
+    uint32_t f1;           /* first-path amplitudes, 2 fractional bits */
     uint32_t f2;
     uint32_t f3;
+    uint8_t dgc;           /* DGC_DECISION, 0..7: dwt_get_dgcdecision() right after the reception */
 } qorvo_rxq_t;
 
-/* REPORT payload extension. Layout (little endian), 43 bytes:
- *   [0]      extension version (1)
+/* REPORT payload extension. Layout (little endian), 45 bytes:
+ *   [0]      extension version (2)
  *   [1..2]   responder die temperature, centi-degrees C (int16, 0x8000 = unavailable)
- *   [3..22]  POLL reception:  fp_index u16, accum_count u16, power u32, f1 u32, f2 u32, f3 u32
- *   [23..42] FINAL reception: same layout */
-#define QORVO_REPORT_EXT_VERSION 1U
-#define QORVO_REPORT_EXT_LEN     43U
+ *   [3..23]  POLL reception:  fp_index u16, accum_count u16, power u32, f1 u32, f2 u32, f3 u32, dgc u8
+ *   [24..44] FINAL reception: same layout */
+#define QORVO_REPORT_EXT_VERSION 2U
+#define QORVO_REPORT_EXT_LEN     45U
+#define QORVO_RXQ_WIRE_LEN       21U
+#define QORVO_DGC_MAX            7U  /* DGC_DECISION is a 3-bit index */
 
 typedef struct {
     qorvo_rxq_t poll;
@@ -46,7 +51,8 @@ typedef struct {
 } qorvo_report_ext_t;
 
 void qorvo_report_ext_pack(uint8_t *out, const qorvo_report_ext_t *ext);
-/* False when len is too short or the version is unknown (a board running other firmware). */
+/* False when len is too short, the version is unknown or a gain step is out of range (a board running
+ * other firmware, or a corrupted frame). */
 bool qorvo_report_ext_unpack(const uint8_t *in, size_t len, qorvo_report_ext_t *ext);
 
 /* Centi-degrees C for a plausible reading (-100..200 C), QORVO_TEMP_UNAVAILABLE otherwise. */

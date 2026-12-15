@@ -51,15 +51,20 @@ CSV_COLUMNS = ["batch_id", "date", "name", "include", *LABELS, "true_distance_m"
 RADIO = ["channel", "preamble", "data_rate", "tx_power", "tx_power_db", "rate_hz", "jitter_ms"]
 # Batch columns copied onto every sample (extra tag columns are added automatically).
 SAMPLE_BATCH_COLUMNS = ["batch", "date", "distance_m", *LABELS, *RADIO, "swap_mode"]
-DIAGNOSTICS = ["rx_power_dbm", "fp_power_dbm", "fp_gap_db"]
-CIR = ["ipatov_power", "ipatov_f1", "ipatov_f2", "ipatov_f3", "ipatov_accum_count", "cia_diag1"]
+# Derived from the raw fields below when a run is read (physics.receive_levels): the values stored in
+# recordings made before record v4 were computed without the gain step and are never used.
+DIAGNOSTICS = ["rx_level_db", "fp_level_db", "rx_power_dbm", "fp_power_dbm", "fp_gap_db"]
+CIR = ["ipatov_power", "ipatov_f1", "ipatov_f2", "ipatov_f3", "ipatov_accum_count", "ipatov_dgc", "cia_diag1"]
 TIMING = ["ra_dtu", "rb_dtu", "da_dtu", "db_dtu"]
 # Record v3: diagnostics of the responder's POLL ("pl_") and FINAL ("fn_") receptions, die temperatures
-# (initiator / responder) and the boot id. All NaN / None for older recordings.
-PEER_RAW = [f"{p}{n}" for p in ("pl_", "fn_") for n in ("fp_index", "accum", "power", "f1", "f2", "f3")]
-PEER_DIAG = [f"{p}{n}" for p in ("pl_", "fn_") for n in ("rx_power_dbm", "fp_power_dbm", "fp_gap_db")]
+# (initiator / responder) and the boot id; v4 adds the receiver gain step ("dgc") of every reception.
+# All NaN / None for older recordings.
+PEER_RAW = [
+    f"{p}{n}" for p in ("pl_", "fn_") for n in ("fp_index", "accum", "power", "f1", "f2", "f3", "dgc")
+]
+PEER_DIAG = [f"{p}{n}" for p in ("pl_", "fn_") for n in DIAGNOSTICS]
 TEMPS = ["temp_init_c", "temp_resp_c"]
-_CACHE_VERSION = 3
+_CACHE_VERSION = 4
 BATCH_FIELDS = {
     "batch_id", "short", "name", "notes", "started_at", "date", "outcome", "source", "n_runs_planned",
     "n_runs", "run_duration_s", "swaps_per_run", "swap_mode", "prior_m", "prior_uncertainty_m", "period_ms",
@@ -346,10 +351,17 @@ def _read_run(path: Path, cache: bool) -> pd.DataFrame:
                 except json.JSONDecodeError:
                     continue
     cols = ["v", "board", "peer", "seq", "time_ms", "host_time", "raw_m", "valid", "direction",
-            "radio_revision", "ipatov_fp_index", *CIR, *TIMING, *DIAGNOSTICS, *PEER_RAW, *PEER_DIAG,
-            *TEMPS, "boot"]  # fmt: skip
+            "radio_revision", "ipatov_fp_index", *CIR, *TIMING, *PEER_RAW, *TEMPS, "boot"]  # fmt: skip
     df = pd.DataFrame(records).reindex(columns=cols)
     df["host_time"] = pd.to_datetime(df["host_time"], format="ISO8601", utc=True)
+    for prefix, (count, power, f, dgc) in {
+        "": ("ipatov_accum_count", "ipatov_power", "ipatov_f", "ipatov_dgc"),
+        "pl_": ("pl_accum", "pl_power", "pl_f", "pl_dgc"),
+        "fn_": ("fn_accum", "fn_power", "fn_f", "fn_dgc"),
+    }.items():
+        levels = physics.receive_levels(df[count], df[power], df[f + "1"], df[f + "2"], df[f + "3"], df[dgc])
+        for name, values in levels.items():
+            df[prefix + name] = values
     if cache:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         with key.open("wb") as f:
@@ -549,7 +561,7 @@ def run_quality(
                 "dt_p99_ms": float(dt.quantile(0.99)) if len(dt) else np.nan,
                 "missing": int((g["dseq"].dropna().clip(lower=1) - 1).sum()),
                 "backsteps": int((dt <= 0).sum()),
-                "diag_coverage": float(g["rx_power_dbm"].notna().mean()),
+                "diag_coverage": float(g["fp_gap_db"].notna().mean()),
                 "outliers": int((np.abs(e - np.median(e)) > 8 * mad).sum()) if mad > 0 else 0,
                 "reboots": int(max(0, g.groupby("board", observed=True)["boot"].nunique().max() - 1))
                 if g["boot"].notna().any()

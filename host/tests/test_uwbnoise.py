@@ -249,7 +249,8 @@ def _write_batch(root, batch_id: str, name: str, notes: str = "", distance: floa
             "host_time": f"2026-12-01T10:00:{i * 0.025:06.3f}+00:00",
             "raw_m": raw, "corrected_m": raw, "valid": True, "direction": "forward" if fwd else "reverse",
             "ipatov_fp_index": 47_300 + (i * 7) % 64, "ra_dtu": ra, "rb_dtu": rb, "da_dtu": da, "db_dtu": db,
-            "rx_power_dbm": -83.0, "fp_power_dbm": -78.5, "fp_gap_db": -4.5,
+            "ipatov_power": 450, "ipatov_f1": 21000, "ipatov_f2": 27000, "ipatov_f3": 25000,
+            "ipatov_accum_count": 115,
         }))  # fmt: skip
     (run_dir / "telemetry.ndjson").write_text("\n".join(lines) + "\nnot json\n")
 
@@ -443,6 +444,44 @@ def test_cir_features_separate_a_clean_first_path_from_a_late_strong_tap():
     assert f["late_energy"][1] == pytest.approx(0.0, abs=1e-9)  # the strong tap is the peak itself
 
 
+def test_levels_are_derived_from_raw_fields_with_the_gain_step_never_from_stored_values(tmp_path):
+    from uwb_lab.core import derive_diagnostics
+
+    exp = tmp_path / "experiments"
+    _write_batch(
+        exp, "eeee5555", "gain step batch"
+    )  # its lines store -83 / -78.5 / -4.5: the old, wrong values
+    path = exp / "eeee5555" / "runs" / "r1" / "telemetry.ndjson"
+    lines = path.read_text().splitlines()[:-1]
+    raw = {
+        "ipatov_power": 450,
+        "ipatov_f1": 21000,
+        "ipatov_f2": 27000,
+        "ipatov_f3": 25000,
+        "ipatov_accum_count": 115,
+    }
+    for version, steps in ((4, {"ipatov_dgc": 3}), (3, {})):
+        records = [{**json.loads(line), **raw, **steps, "v": version} for line in lines]
+        path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+        ds = data.load(experiments=exp, conditions_csv=tmp_path / "c.csv")
+        s = ds.samples
+        expected = derive_diagnostics(records[0])  # the host's scalar derivation
+        assert s["fp_gap_db"].iloc[0] == pytest.approx(expected["fp_gap_db"]) and s["fp_gap_db"].iloc[0] > 0
+        if steps:
+            assert s["rx_power_dbm"].iloc[0] == pytest.approx(expected["rx_power_dbm"])
+            assert s["fp_power_dbm"].iloc[0] == pytest.approx(expected["fp_power_dbm"])
+            assert s["rx_power_dbm"].iloc[0] == pytest.approx(s["rx_level_db"].iloc[0] + 18)
+        else:  # no gain step recorded: no absolute level, but the relative level and the gap stay
+            assert s["rx_power_dbm"].isna().all() and s["fp_power_dbm"].isna().all()
+            assert s["rx_level_db"].notna().all() and s["pl_rx_level_db"].isna().all()
+        assert not (s["rx_power_dbm"] == -83.0).any()
+    levels = physics.receive_levels([0, 100, 100], [5, 0, 50], [1, 1, 1], [1, 1, 1], [1, 1, 1], [1, 1, 1])
+    assert np.isnan(levels["rx_level_db"][:2]).all() and np.isfinite(
+        levels["rx_level_db"][2]
+    )  # no count, no power
+    assert np.isnan(physics.receive_levels(100, 50, 1, 1, 1)["rx_power_dbm"]).all()  # no gain step
+
+
 def test_loader_reads_v3_columns_cir_windows_and_flags_reboots(tmp_path):
     exp = tmp_path / "experiments"
     _write_batch(exp, "dddd4444", "v3 batch")
@@ -515,23 +554,21 @@ def _locked_exchanges(
             "board": 1, "peer": 2, "unit": "u", "err_m": err,
             "ipatov_fp_index": 64 * 740 + ph["answer"], "da_dtu": 64 * (da // 64) - ph["poll"],
             "rb_dtu": 64 * 3_000_000 + ph["final"], "db_dtu": db, "ra_dtu": da + tof_dtu,
-            "pl_fp_index": np.nan, "fn_fp_index": np.nan, "clock_ppm": ppm,
+            "pl_fp_index": 64 * 741 + ph["poll"], "fn_fp_index": 64 * 742 + ph["final"], "clock_ppm": ppm,
             "w_ans_rx": w["answer"], "w_poll_rx": w["poll"], "w_final_rx": w["final"],
         }
     )  # fmt: skip
 
 
-def test_phase_bins_read_the_three_receptions_from_the_intervals():
+def test_phase_bins_are_the_logged_phases_and_match_the_timestamps():
     s = _locked_exchanges(1000)
     b = phase.phase_bins(s)
     assert (b["ph_answer"] == s["ipatov_fp_index"] % 64).all()
-    assert (b["ph_poll"] == (-s["da_dtu"]) % 64).all() and (b["ph_final"] == s["rb_dtu"] % 64).all()
-    s["pl_fp_index"], s["fn_fp_index"] = 64 * 741 + 5, 64 * 742 + 9  # v3 records carry the exact phases
-    b3 = phase.phase_bins(s)
-    assert (b3["ph_poll"] == 5).all() and (b3["ph_final"] == 9).all()
-    assert (phase.phase_bins(s, prefer_logged=False)["ph_poll"] == b["ph_poll"]).all()
+    assert (b["ph_poll"] == s["pl_fp_index"] % 64).all() and (b["ph_final"] == s["fn_fp_index"] % 64).all()
+    ts = phase.timestamp_phases(s)  # the sub-tap part of the intervals is the same phase (no clock step here)
+    assert (ts["ts_poll"] == b["ph_poll"]).all() and (ts["ts_final"] == b["ph_final"]).all()
     with pytest.raises(ValueError):
-        phase.phase_bins(s.assign(da_dtu=np.nan))
+        phase.phase_bins(s.assign(pl_fp_index=np.nan))  # records before v3
     with pytest.raises(ValueError):
         phase.add_equalised(s.assign(batch="only"), mode="other")
 
@@ -554,13 +591,13 @@ def test_pixel_lock_removes_the_phase_error_without_using_the_error():
     assert (s["err_m"] - term).std() < 0.8 * s["err_m"].std()
     parts = lock.terms(s)
     assert parts["answer"].std() > parts["poll"].std() > parts["final"].std()
-    # the unknown decode constant of the responder phases does not matter
-    moved = s.assign(da_dtu=s["da_dtu"] + 11, rb_dtu=s["rb_dtu"] + 23)
+    # another origin of the phase (same for every reception, as it is for logged phases) does not matter
+    moved = s.assign(**{c: s[c] + 11 for c in ("ipatov_fp_index", "pl_fp_index", "fn_fp_index")})
     assert np.allclose(phase.PixelLock(smooth=0).fit(moved).term_m(moved), term, atol=1e-9)
-    assert set(lock.to_dict()["tables"]) == {"b1/answer", "b2/poll", "b2/final"}
+    assert set(lock.to_dict()["tables"]) == {"b1", "b2"}  # one table per receiving board
 
 
-def test_the_locks_give_two_tof_and_scan_shifts_the_responder_phases_only():
+def test_the_locks_give_two_tof_from_the_intervals():
     s = _locked_exchanges(2000)
     da, db = s["da_dtu"].to_numpy(), s["db_dtu"].to_numpy()
     rb = db / (1 + 2.8e-6) + 426.4  # responder round of an exchange with the same clock offset
@@ -568,22 +605,63 @@ def test_the_locks_give_two_tof_and_scan_shifts_the_responder_phases_only():
     s["clock_ppm"] = physics.clock_offset_ppm(s["ra_dtu"], s["rb_dtu"], s["da_dtu"], s["db_dtu"])
     res = phase.lock_residual(s)
     assert abs(np.median(res["two_tof_ap"]) - 426.4) < 1.0 and abs(np.median(res["two_tof_af"]) - 426.4) < 1.0
-    lock = phase.PixelLock(smooth=1).fit(s)
-    assert np.allclose(phase.lock_scan(s, lock), lock.term_m(s))
-    one_tap = 64 * physics.DTU_S * physics.C_AIR_M_S / 2  # distance that shifts 2 ToF by exactly one tap
-    assert np.allclose(phase.lock_scan(s, lock, dd_m=one_tap), lock.term_m(s))  # periodic in the tap
-    assert not np.allclose(phase.lock_scan(s, lock, dd_m=one_tap / 2), lock.term_m(s))
 
 
-def test_online_correction_is_causal_and_learns_quickly():
-    s = _locked_exchanges(6000)
-    term = phase.online_term_m(s, window=1000, refresh=50, warmup=300)
-    assert np.isnan(term[:300]).all() and np.isfinite(term[300:]).all()
-    changed = s.copy()
-    # the future must not leak into the past
-    changed.loc[3000:, ["ipatov_fp_index", "da_dtu", "rb_dtu"]] += 17
-    term2 = phase.online_term_m(changed, window=1000, refresh=50, warmup=300)
-    assert np.allclose(term[:3000], term2[:3000], equal_nan=True)
-    assert (s["err_m"] - term)[300:].std() < 0.8 * s["err_m"][300:].std()
-    by_unit = phase.online_term_by_unit(s, window=1000, refresh=50, warmup=300)
-    assert np.allclose(by_unit.to_numpy(), term, equal_nan=True)
+def _edge_exchanges(n: int = 24_000, seed: int = 0) -> pd.DataFrame:
+    """Exchanges whose error is the weighted sum over the three receptions of one function of their edge
+    shape and gap, plus a batch offset and noise; the CIR amplitudes are built from the shape ratios."""
+    rng = np.random.default_rng(seed)
+    g = lambda x, y, gap: 0.04 * x - 0.03 * y - 0.01 * (gap - 1.7) + 0.02 * x * (gap - 1.7)  # noqa: E731
+    w = {"answer": 0.5, "poll": 0.35, "final": 0.15}
+    cols, err = {}, np.zeros(n)
+    for r, (prefix, gap_col) in phase._EDGE.items():
+        x, y, gap = rng.normal(0.26, 0.15, n), rng.normal(-0.06, 0.13, n), rng.normal(1.7, 0.4, n)
+        f1 = np.exp(rng.normal(9, 0.3, n))
+        cols.update(
+            {f"{prefix}1": f1, f"{prefix}2": f1 * np.exp(x), f"{prefix}3": f1 * np.exp(x + y), gap_col: gap}
+        )
+        err += w[r] * g(x, y, gap)
+    batch = np.arange(n) % 4
+    return pd.DataFrame(
+        {
+            **cols, "board": 1, "peer": 2, "batch": [f"b{i}" for i in batch], "unit": "u",
+            "err_m": err + 0.01 * batch + rng.normal(0, 0.002, n),
+            "w_ans_rx": w["answer"], "w_poll_rx": w["poll"], "w_final_rx": w["final"],
+        }
+    )  # fmt: skip
+
+
+def test_edge_features_are_the_gain_free_shape_of_each_reception():
+    s = _edge_exchanges(500)
+    f = phase.edge_features(s)
+    assert np.allclose(f["poll_x"], np.log(s["pl_f2"] / s["pl_f1"])) and np.allclose(
+        f["final_y"], np.log(s["fn_f3"] / s["fn_f2"])
+    )
+    assert np.allclose(f["answer_gap"], s["fp_gap_db"])
+    scaled = s.assign(
+        ipatov_f1=4 * s["ipatov_f1"], ipatov_f2=4 * s["ipatov_f2"], ipatov_f3=4 * s["ipatov_f3"]
+    )
+    assert np.allclose(
+        phase.edge_features(scaled)[["answer_x", "answer_y"]], f[["answer_x", "answer_y"]]
+    )  # gain cancels
+
+
+def test_edge_model_is_learnt_on_other_batches_and_splits_terms_by_reception():
+    s = _edge_exchanges()
+    phase.add_edge_corrected(s, degree=3)
+    noise = 0.002  # what _edge_exchanges adds to the error
+    assert phase.pooled_sigma(s, "err_m") > 2 * noise
+    assert phase.pooled_sigma(s, "err_edge_m") < 1.2 * noise  # recovered on held-out batches
+    model = phase.EdgeModel(degree=3).fit(s)
+    parts = model.terms(s)
+    assert np.allclose(sum(parts.values()), model.term_m(s) + model.center)
+    assert abs(model.term_m(s).mean()) < 1e-9  # the level of the fit is free: zero mean on the training data
+    assert parts["answer"].std() > parts["poll"].std() > parts["final"].std() > 0  # weights 0.5 / 0.35 / 0.15
+    assert len(model.to_dict()["coefficients"]["b1"]) == 19  # monomials of degree <= 3 in three features
+    answer_only = phase.EdgeModel(degree=3, receptions=("answer",)).fit(s)
+    assert set(answer_only.terms(s)) == {"answer"}
+    separate = phase.EdgeModel(degree=3, share=False).fit(s)
+    assert set(separate.to_dict()["coefficients"]) == {f"b{b}/{r}" for b in (1, 2) for r in phase.RECEPTIONS}
+    assert phase.pooled_sigma(s.assign(e=s["err_m"] - separate.term_m(s)), "e") < 1.2 * noise
+    with pytest.raises(ValueError):
+        phase.add_edge_corrected(s.assign(batch="only"))

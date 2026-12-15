@@ -1,29 +1,31 @@
-"""The first-path phase of a DW3000 reception, and the timestamp error that depends on it.
+"""The first-path error of a DW3000 reception: sub-tap phase (pixel locking) and leading-edge shape.
 
-The CIA reports the leading edge of every received frame as ``ipatov_fp_index`` = integer CIR tap
-+ 1/64 tap (1 tap = 64 DTU = 1.0016 ns). The sub-tap part is the *phase* ``P`` (0..63 DTU here). Two
-facts from the v2 telemetry carry everything this module does:
+A DS-TWR range is made of three timestamped receptions: the ANSWER at the initiator, the POLL and the
+FINAL at the responder. Record v3 logs the CIA diagnostics of all three (``ipatov_*``, ``pl_*``, ``fn_*``:
+first-path index, three first-path amplitudes F1-F3, accumulated symbols, power), so everything here is
+computed per reception and combined with the DS-TWR range weights ``w`` (``physics.rx_timestamp_weights``):
+a timestamp error ``b`` (taps) on a reception moves the range by ``c * tap * w * b`` (``KAPPA_M * w * b``).
 
-1. **The RX timestamp contains the phase.** ``(ra - fp_index) mod 64`` takes one value per board (plus
-   a few 8-DTU steps that follow the clock-offset estimate), so the sub-tap part of a reception
-   timestamp *is* the first-path phase. The intervals ``da = t3 - t2`` and ``rb = t6 - t3`` are
-   differences against a scheduled TX time that is a constant modulo 64, so ``(-da) mod 64`` and
-   ``rb mod 64`` are the phases of the responder's POLL and FINAL receptions up to a constant shift:
-   all three phases of an exchange can be read from v2 records.
-2. **The phase is not uniform, and that is the bias.** If the leading-edge estimator snaps positions
-   towards some sub-tap values, the true sub-tap position (uniform over a run: the two crystals beat
-   against each other) is mapped onto a non-uniform histogram of ``P``. Equalising that histogram
-   (``F(P)`` = its CDF) gives back a uniform position, and the difference ``P - F(P)`` *is* the
-   timestamp bias of the estimator at ``P``. It needs no ground truth, and it is invariant to the
-   unknown constant shift above, so the same recipe works for all three receptions.
+Two observable causes of that timestamp error are handled:
 
-A bias ``b`` (taps) on a reception with DS-TWR weight ``w`` moves the range by ``c * tap * w * b``
-(``physics.rx_timestamp_weights``). Raw data is never modified: terms and corrected errors are new columns.
+1. **The phase.** ``fp_index mod 64`` is the position of the leading edge between two CIR taps (1/64 tap =
+   1 DTU). If the estimator snaps positions towards some sub-tap values, the true position (uniform over a
+   run: the two crystals beat against each other) is mapped onto a non-uniform histogram of the phase, and
+   ``P - CDF(P)`` *is* the timestamp bias at ``P``. It needs no ground truth, and it is the same table for
+   every reception a board makes (``PixelLock``). The phases of one exchange are not independent: the
+   DS-TWR intervals lock POLL and FINAL to the ANSWER (``lock_residual``).
+2. **The shape.** F1-F3, the amplitudes of the three CIR samples at the detected edge, and the gap between
+   the total and the first-path level tell how well the window is centred on the pulse and how much the
+   channel adds behind it. One function of those per receiving board, summed over the three receptions with
+   their weights, is the supervised correction ``EdgeModel``.
+
+Raw data is never modified: terms and corrected errors are new columns.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from itertools import combinations_with_replacement
 
 import numpy as np
 import pandas as pd
@@ -35,78 +37,79 @@ KAPPA_M = physics.C_AIR_M_S * physics.CIR_TAP_S  # metres of range per tap of ti
 RECEPTIONS = ("answer", "poll", "final")
 # reception -> (column of the receiving board, column of its range weight)
 _RX = {"answer": ("board", "w_ans_rx"), "poll": ("peer", "w_poll_rx"), "final": ("peer", "w_final_rx")}
+# reception -> (prefix of its first-path amplitude columns, column of its first-path gap)
+_EDGE = {
+    "answer": ("ipatov_f", "fp_gap_db"),
+    "poll": ("pl_f", "pl_fp_gap_db"),
+    "final": ("fn_f", "fn_fp_gap_db"),
+}
+_FP_INDEX = {"answer": "ipatov_fp_index", "poll": "pl_fp_index", "final": "fn_fp_index"}
+EDGE_CLIP = (
+    4.0  # standardised features are clipped to ±EDGE_CLIP so that a polynomial cannot explode on an outlier
+)
 
 
 # ------------------------------------------------------------------------------------ the three phases
 
 
-def phase_bins(s: pd.DataFrame, prefer_logged: bool = True) -> pd.DataFrame:
-    """Integer phase (0..63, 1 DTU = 1/64 tap) of the ANSWER, POLL and FINAL receptions of every exchange.
+def phase_bins(s: pd.DataFrame) -> pd.DataFrame:
+    """Integer phase (0..63, 1 DTU = 1/64 tap) of the ANSWER, POLL and FINAL receptions of every exchange."""
+    cols = [_FP_INDEX[r] for r in RECEPTIONS]
+    if s[cols].isna().any().any():
+        raise ValueError("rows without the fp_index of all three receptions (records before v3)")
+    return pd.DataFrame(
+        {f"ph_{r}": np.rint(s[_FP_INDEX[r]].to_numpy(float)).astype(np.int64) % TAP_DTU for r in RECEPTIONS},
+        index=s.index,
+    )
 
-    ANSWER (initiator) is ``ipatov_fp_index mod 64``. The responder's receptions are read from the logged
-    intervals: ``(-da) mod 64`` (POLL) and ``rb mod 64`` (FINAL), phases up to a constant shift and up to
-    the clock-offset step of the timestamp (see module docstring). When every row carries the v3
-    responder diagnostics (``pl_/fn_fp_index``) and ``prefer_logged`` is set, those exact phases are used.
+
+def timestamp_phases(s: pd.DataFrame) -> pd.DataFrame:
+    """Sub-tap part of the three reception timestamps, read from the logged intervals (DTU, 0..63).
+
+    ``ra mod 64`` (ANSWER), ``(-da) mod 64`` (POLL) and ``rb mod 64`` (FINAL): the transmit times lie on a
+    coarse grid, so each interval carries the sub-tap part of one reception timestamp plus a constant per
+    board. Next to the logged phase it differs by that constant and by the clock-offset compensation the
+    receiver adds to the timestamp (steps of 8 DTU).
     """
-    if s[["ipatov_fp_index", "da_dtu", "rb_dtu"]].isna().any().any():
-        raise ValueError("rows without fp_index or intervals: drop them before decoding the phases")
-    ans = np.rint(s["ipatov_fp_index"].to_numpy(float)).astype(np.int64) % TAP_DTU
-    out = {"ph_answer": ans}
-    logged = prefer_logged and bool(s["pl_fp_index"].notna().all()) and bool(s["fn_fp_index"].notna().all())
-    if logged:
-        out["ph_poll"] = np.rint(s["pl_fp_index"].to_numpy(float)).astype(np.int64) % TAP_DTU
-        out["ph_final"] = np.rint(s["fn_fp_index"].to_numpy(float)).astype(np.int64) % TAP_DTU
-    else:
-        out["ph_poll"] = (-np.rint(s["da_dtu"].to_numpy(float)).astype(np.int64)) % TAP_DTU
-        out["ph_final"] = np.rint(s["rb_dtu"].to_numpy(float)).astype(np.int64) % TAP_DTU
-    return pd.DataFrame(out, index=s.index)
-
-
-def clock_step_dtu(s: pd.DataFrame) -> pd.Series:
-    """Offset of the ANSWER timestamp from ``fp_index`` in DTU, relative to the commonest value per initiator.
-
-    ``(ra - fp_index) mod 512`` is constant up to steps of 8 DTU (1/8 tap): the receiver adds a
-    clock-offset compensation to the timestamp (preamble length x crystal offset, quantised). The steps
-    follow ``clock_ppm`` and ``cia_diag1``; the error follows the *fp phase*, not the shifted timestamp.
-    """
-    raw = (np.rint(s["ra_dtu"].to_numpy(float)) - np.rint(s["ipatov_fp_index"].to_numpy(float))) % 512
-    raw = pd.Series(raw, index=s.index)
-    ref = raw.groupby(s["initiator"].to_numpy()).transform(lambda x: x.mode().iloc[0])
-    return ((raw - ref + 256) % 512) - 256
+    d = {"answer": s["ra_dtu"], "poll": -s["da_dtu"], "final": s["rb_dtu"]}
+    return pd.DataFrame(
+        {f"ts_{r}": np.rint(d[r].to_numpy(float)).astype(np.int64) % TAP_DTU for r in RECEPTIONS},
+        index=s.index,
+    )
 
 
 def phase_sum(s: pd.DataFrame, a: str = "ra_dtu", b: str = "da_dtu") -> np.ndarray:
     """``(a - b) mod 64`` in cycles: the sum of two reception phases plus a constant.
 
     ``ra - da = 2 ToF + (clock offset) x da`` up to timestamp noise, so this is ``2 ToF + e da`` modulo
-    one tap: the quantity that locks the POLL phase to the ANSWER phase (see notebook 03a section 4).
+    one tap: the quantity that locks the POLL phase to the ANSWER phase.
     """
     d = np.rint(s[a].to_numpy(float)) - np.rint(s[b].to_numpy(float))
     return (d % TAP_DTU) / TAP_DTU
-
-
-def smooth_circular(s: pd.DataFrame, cycles: np.ndarray, window: int = 61) -> pd.Series:
-    """Rolling circular mean (in cycles) of ``cycles`` inside every unit: the slow part of a phase."""
-    angle = 2 * np.pi * np.asarray(cycles, float)
-    unit = s["unit"].to_numpy()
-
-    def roll(x: np.ndarray) -> np.ndarray:
-        return (
-            pd.Series(x)
-            .groupby(unit)
-            .transform(lambda v: v.rolling(window, center=True, min_periods=window // 3).mean())
-            .to_numpy()
-        )
-
-    return pd.Series(
-        np.angle(roll(np.cos(angle)) + 1j * roll(np.sin(angle))) / (2 * np.pi) % 1, index=s.index
-    )
 
 
 def circular_mean(cycles: np.ndarray) -> tuple[float, float]:
     """Mean direction (cycles in [0, 1)) and resultant length (1 = all equal, 0 = uniform)."""
     z = np.exp(2j * np.pi * np.asarray(cycles, float)).mean()
     return float(np.angle(z) / (2 * np.pi) % 1), float(abs(z))
+
+
+def lock_residual(s: pd.DataFrame) -> pd.DataFrame:
+    """The two combinations of intervals that equal ``2 ToF`` (DTU, modulo one tap) up to timestamp noise.
+
+    ``ra - da = 2 ToF + e da`` and ``rb - db = 2 ToF - e db`` with ``e`` the crystal offset
+    (``clock_ppm``): removing the clock term leaves the same number twice, whatever the direction, batch
+    or session. Each is also the *sum of two reception phases* (ANSWER + POLL, ANSWER + FINAL), which
+    is why the three phases of an exchange are not independent.
+    """
+    ra, rb, da, db = (np.rint(s[c].to_numpy(float)) for c in ("ra_dtu", "rb_dtu", "da_dtu", "db_dtu"))
+    e = s["clock_ppm"].to_numpy(float) * 1e-6
+    return pd.DataFrame({"two_tof_ap": ra - da - e * da, "two_tof_af": rb - db + e * db}, index=s.index)
+
+
+def two_tof_dtu(distance_m: float) -> float:
+    """``2 ToF`` in DTU for a distance in metres."""
+    return 2 * distance_m / physics.C_AIR_M_S / physics.DTU_S
 
 
 # ------------------------------------------------------------------------------------- equalisation
@@ -126,7 +129,7 @@ def implied_bias_taps(bins: np.ndarray, smooth: int = 1) -> np.ndarray:
     """Timestamp bias (taps) per phase bin implied by the phase histogram, zero mean over the samples.
 
     ``P - F(P)`` with ``F`` the empirical CDF (the position that would make the phase uniform). Shifting the
-    origin of ``P`` only adds a constant, so the table does not care about the unknown decode constant.
+    origin of ``P`` only adds a constant to the table.
     """
     h = occupancy(bins, smooth) / TAP_DTU
     cdf = np.cumsum(h) - h / 2
@@ -135,24 +138,27 @@ def implied_bias_taps(bins: np.ndarray, smooth: int = 1) -> np.ndarray:
 
 
 class PixelLock:
-    """One implied-bias table per (receiving board, reception), turned into a range term per exchange.
+    """One implied-bias table per receiving board, turned into a range term per exchange.
 
-    ``fit`` only uses the phases (no ground truth). ``terms`` gives the metres each reception adds to the
-    range, ``KAPPA_M * w * table[phase]``; the corrected error is ``err_m - term_m``. Rows whose board has
-    no table (never seen when fitting) get NaN.
+    The table of a board is built from the phases of *all* the receptions it makes (``receptions``): the
+    three receptions of a board have the same table, so pooling them triples the data. ``fit`` only uses the
+    phases (no ground truth). ``terms`` gives the metres each reception adds to the range,
+    ``KAPPA_M * w * table[phase]``; the corrected error is ``err_m - term_m``. Rows whose board has no table
+    (never seen when fitting) get NaN.
     """
 
     def __init__(self, receptions: Sequence[str] = RECEPTIONS, smooth: int = 1) -> None:
         self.receptions, self.smooth = tuple(receptions), smooth
-        self.tables: dict[tuple[int, str], np.ndarray] = {}
+        self.tables: dict[int, np.ndarray] = {}
 
     def fit(self, s: pd.DataFrame, bins: pd.DataFrame | None = None) -> PixelLock:
         bins = phase_bins(s) if bins is None else bins
+        rx = {r: s[_RX[r][0]].to_numpy() for r in self.receptions}
+        boards = np.unique(np.concatenate(list(rx.values())))
         self.tables = {}
-        for r in self.receptions:
-            rx = s[_RX[r][0]].to_numpy()
-            for b in np.unique(rx):
-                self.tables[(int(b), r)] = implied_bias_taps(bins[f"ph_{r}"].to_numpy()[rx == b], self.smooth)
+        for b in boards:
+            ph = np.concatenate([bins[f"ph_{r}"].to_numpy()[rx[r] == b] for r in self.receptions])
+            self.tables[int(b)] = implied_bias_taps(ph, self.smooth)
         return self
 
     def terms(self, s: pd.DataFrame, bins: pd.DataFrame | None = None) -> dict[str, np.ndarray]:
@@ -162,10 +168,9 @@ class PixelLock:
             rx, w = s[_RX[r][0]].to_numpy(), s[_RX[r][1]].to_numpy(float)
             ph = bins[f"ph_{r}"].to_numpy()
             term = np.full(len(s), np.nan)
-            for (b, rr), table in self.tables.items():
-                if rr == r:
-                    m = rx == b
-                    term[m] = KAPPA_M * w[m] * table[ph[m]]
+            for b, table in self.tables.items():
+                m = rx == b
+                term[m] = KAPPA_M * w[m] * table[ph[m]]
             out[r] = term
         return out
 
@@ -173,12 +178,12 @@ class PixelLock:
         return np.sum(list(self.terms(s, bins).values()), axis=0)
 
     def to_dict(self) -> dict:
-        """What a live implementation stores: 64 bias values (taps) per receiving board and reception."""
+        """What a live implementation stores: 64 bias values (taps) per receiving board."""
         return {
-            "version": 1,
             "unit": "tap",
             "kappa_m_per_tap": KAPPA_M,
-            "tables": {f"b{b}/{r}": t.tolist() for (b, r), t in sorted(self.tables.items())},
+            "receptions": list(self.receptions),
+            "tables": {f"b{b}": t.tolist() for b, t in sorted(self.tables.items())},
         }
 
 
@@ -194,7 +199,7 @@ def add_equalised(
 
     ``mode="own"``: each group (default a batch) is equalised on its own histograms, which uses the group's
     own phases but never its errors. ``mode="other"``: tables are learnt on all *other* groups, the
-    leave-one-batch-out test of a stored table (a group whose board is unseen gets NaN).
+    leave-one-group-out test of a stored table (a group whose board is unseen gets NaN).
     """
     bins = phase_bins(samples)
     labels = samples[group].astype(str).to_numpy()
@@ -211,45 +216,6 @@ def add_equalised(
     return samples
 
 
-def online_term_m(
-    unit: pd.DataFrame,
-    window: int = 1000,
-    refresh: int = 50,
-    warmup: int = 200,
-    receptions: Sequence[str] = RECEPTIONS,
-    smooth: int = 1,
-    bins: pd.DataFrame | None = None,
-) -> np.ndarray:
-    """Causal version for one unit in time order: the tables of sample ``i`` use only samples before ``i``.
-
-    Tables are rebuilt every ``refresh`` samples from the last ``window`` samples (what a live node could do
-    with a running histogram); the first ``warmup`` samples get NaN.
-    """
-    bins = phase_bins(unit) if bins is None else bins
-    out = np.full(len(unit), np.nan)
-    for i in range(warmup, len(unit), refresh):
-        past = slice(max(0, i - window), i)
-        model = PixelLock(receptions, smooth).fit(unit.iloc[past], bins.iloc[past])
-        now = slice(i, min(len(unit), i + refresh))
-        out[now] = model.term_m(unit.iloc[now], bins.iloc[now])
-    return out
-
-
-def online_term_by_unit(
-    s: pd.DataFrame,
-    window: int = 1000,
-    refresh: int = 50,
-    warmup: int = 300,
-    receptions: Sequence[str] = RECEPTIONS,
-    smooth: int = 1,
-) -> pd.Series:
-    """``online_term_m`` for every unit of ``s`` (rows of a unit in time order), aligned to ``s.index``."""
-    out = pd.Series(np.nan, index=s.index)
-    for _, g in s.groupby("unit", observed=True, sort=False):
-        out.loc[g.index] = online_term_m(g, window, refresh, warmup, receptions, smooth)
-    return out
-
-
 def scale_check(err: np.ndarray, term: np.ndarray) -> dict[str, float]:
     """Regress the error on the predicted term: ``scale`` should be ~1 if the table describes the real bias.
 
@@ -259,22 +225,6 @@ def scale_check(err: np.ndarray, term: np.ndarray) -> dict[str, float]:
     e, t = err[m] - err[m].mean(), term[m] - term[m].mean()
     scale = float(e @ t / (t @ t))
     return {"scale": scale, "var_removed": float(1 - np.var(e - t) / np.var(e)), "n": int(m.sum())}
-
-
-# -------------------------------------------------------------------------------------- curves / toy
-
-
-def binned_mean(
-    x: np.ndarray, y: np.ndarray, bins: int = 32, lo: float = 0.0, hi: float = 1.0
-) -> pd.DataFrame:
-    """Mean, std and count of ``y`` in equal bins of ``x`` (no cluster s.e.: see ``stats.binned_stats``)."""
-    edges = np.linspace(lo, hi, bins + 1)
-    idx = np.clip(np.digitize(x, edges) - 1, 0, bins - 1)
-    g = pd.Series(np.asarray(y, float)).groupby(idx)
-    centres = (edges[:-1] + edges[1:]) / 2
-    return pd.DataFrame(
-        {"x": centres[g.mean().index], "mean": g.mean(), "std": g.std(), "n": g.size()}
-    ).reset_index(drop=True)
 
 
 def toy_pixel_locking(
@@ -304,44 +254,151 @@ def toy_pixel_locking(
     }
 
 
-# ------------------------------------------------------------------------- locks between receptions
+# ------------------------------------------------------------------------------- the leading-edge shape
 
 
-def lock_residual(s: pd.DataFrame) -> pd.DataFrame:
-    """The two combinations of intervals that equal ``2 ToF`` (DTU, modulo one tap) up to timestamp noise.
+def edge_features(s: pd.DataFrame) -> pd.DataFrame:
+    """Gain-independent shape of the leading edge of every reception: ``<reception>_x``, ``_y``, ``_gap``.
 
-    ``ra - da = 2 ToF + e da`` and ``rb - db = 2 ToF - e db`` with ``e`` the crystal offset
-    (``clock_ppm``): removing the clock term leaves the same number twice, whatever the direction, batch
-    or session. Each is also the *sum of two reception phases* (ANSWER + POLL, ANSWER + FINAL), which
-    is why the three phases of an exchange are not independent.
+    ``x = log F2/F1`` and ``y = log F3/F2`` are the amplitude ratios of the three CIR samples at the detected
+    edge (the receiver's gain step cancels), ``gap`` is ``fp_gap_db``, the total minus the first-path level.
+    The detected index itself is not among them, so the features carry no timestamp.
     """
-    ra, rb, da, db = (np.rint(s[c].to_numpy(float)) for c in ("ra_dtu", "rb_dtu", "da_dtu", "db_dtu"))
-    e = s["clock_ppm"].to_numpy(float) * 1e-6
-    return pd.DataFrame({"two_tof_ap": ra - da - e * da, "two_tof_af": rb - db + e * db}, index=s.index)
+    out = {}
+    for r in RECEPTIONS:
+        prefix, gap = _EDGE[r]
+        f1, f2, f3 = (s[f"{prefix}{i}"].to_numpy(float) for i in (1, 2, 3))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out[f"{r}_x"], out[f"{r}_y"] = np.log(f2 / f1), np.log(f3 / f2)
+        out[f"{r}_gap"] = s[gap].to_numpy(float)
+    return pd.DataFrame(out, index=s.index)
 
 
-def two_tof_dtu(distance_m: float) -> float:
-    """``2 ToF`` in DTU for a distance in metres."""
-    return 2 * distance_m / physics.C_AIR_M_S / physics.DTU_S
+def _poly(z: np.ndarray, degree: int) -> np.ndarray:
+    """All monomials of the columns of ``z`` of total degree 1..``degree``."""
+    cols = [
+        np.prod(z[:, list(c)], axis=1)
+        for d in range(1, degree + 1)
+        for c in combinations_with_replacement(range(z.shape[1]), d)
+    ]
+    return np.column_stack(cols)
 
 
-def lock_scan(
-    s: pd.DataFrame, model: PixelLock, dppm: float = 0.0, dd_m: float = 0.0, bins: pd.DataFrame | None = None
-) -> np.ndarray:
-    """Range term (m) if the crystal offset were ``dppm`` ppm higher and the distance ``dd_m`` larger.
+class EdgeModel:
+    """``err = offset[group] + sum_k w_k * g_{board_k}(edge_k)`` over the logged receptions.
 
-    The ANSWER phase is what it is; the POLL and FINAL phases follow from the locks of ``lock_residual``:
-    ``+e da`` and ``-e db`` for the clock, ``+2 dd / c`` for the distance. The tables stay fixed, so this
-    predicts how the *apparent* single-phase curve changes with ppm and distance.
+    Each *receiving board* has one smooth function ``g`` of the leading-edge shape (``edge_features`` of the
+    reception, polynomial of total degree ``degree``) shared by all its receptions; every reception
+    contributes with its DS-TWR range weight ``w`` (0.50 ANSWER, 0.35 POLL, 0.15 FINAL). ``share=False`` fits
+    one function per (board, reception) instead. Fitted by ridge least squares on the error minus its group
+    mean (the offset of a batch is not a property of the receiver); ``term_m`` has no offset.
+
+    Supervised: it needs errors, i.e. a static scene or known distances to learn from, but the stored
+    coefficients apply to any exchange. Rows need finite features for the chosen receptions.
     """
-    bins = phase_bins(s) if bins is None else bins
-    da, db = s["da_dtu"].to_numpy(float), s["db_dtu"].to_numpy(float)
-    dist = two_tof_dtu(dd_m)
-    shift = {"poll": dist + dppm * 1e-6 * da, "final": dist - dppm * 1e-6 * db, "answer": 0.0 * da}
-    moved = bins.copy()
-    for r, sh in shift.items():
-        moved[f"ph_{r}"] = (bins[f"ph_{r}"].to_numpy() + np.rint(sh).astype(np.int64)) % TAP_DTU
-    return model.term_m(s, moved)
+
+    def __init__(
+        self,
+        degree: int = 3,
+        receptions: Sequence[str] = RECEPTIONS,
+        share: bool = True,
+        ridge: float = 1e-8,
+    ) -> None:
+        self.degree, self.receptions, self.share, self.ridge = degree, tuple(receptions), share, ridge
+
+    def _z(self, df: pd.DataFrame) -> dict[str, np.ndarray]:
+        feats = edge_features(df)
+        return {
+            r: np.clip(
+                (feats[[f"{r}_x", f"{r}_y", f"{r}_gap"]].to_numpy() - self.mu) / self.sd,
+                -EDGE_CLIP,
+                EDGE_CLIP,
+            )
+            for r in self.receptions
+        }
+
+    def _keys(self) -> list[tuple[int, str | None]]:
+        return [(b, r) for b in self.boards for r in ([None] if self.share else self.receptions)]
+
+    def _blocks(self, df: pd.DataFrame) -> dict[tuple[int, str | None], dict[str, np.ndarray]]:
+        """Per function key, the design columns contributed by each reception (zeros when not applicable)."""
+        poly = {r: _poly(z, self.degree) for r, z in self._z(df).items()}
+        out = {}
+        for board, only in self._keys():
+            per = {}
+            for r in self.receptions:
+                on = (df[_RX[r][0]].to_numpy() == board) * df[_RX[r][1]].to_numpy(float)
+                per[r] = poly[r] * (on * (only in (None, r)))[:, None]
+            out[(board, only)] = per
+        return out
+
+    def fit(self, train: pd.DataFrame, group: str = "batch") -> EdgeModel:
+        feats = edge_features(train)
+        pooled = np.vstack([feats[[f"{r}_x", f"{r}_y", f"{r}_gap"]].to_numpy() for r in self.receptions])
+        self.mu, self.sd = pooled.mean(axis=0), pooled.std(axis=0)
+        self.boards = sorted(set(train["board"]) | set(train["peer"]))
+        x = np.column_stack([sum(per.values()) for per in self._blocks(train).values()])
+        labels = train[group].astype(str).to_numpy()
+        x = x - pd.DataFrame(x).groupby(labels).transform("mean").to_numpy()  # within-group, like the error
+        y = train["err_m"].to_numpy(float)
+        y = y - pd.Series(y).groupby(labels).transform("mean").to_numpy()
+        self.beta = np.linalg.solve(x.T @ x + self.ridge * len(x) * np.eye(x.shape[1]), x.T @ y)
+        self.center = float(
+            np.mean(sum(self.terms(train).values()))
+        )  # the fit leaves the level free: zero mean on train
+        return self
+
+    def terms(self, df: pd.DataFrame) -> dict[str, np.ndarray]:
+        """The correction split by reception: ``{"answer": ..., "poll": ..., "final": ...}`` (metres)."""
+        n_terms = len(self.beta) // len(self._keys())
+        out = {r: np.zeros(len(df)) for r in self.receptions}
+        for i, per in enumerate(self._blocks(df).values()):
+            coef = self.beta[i * n_terms : (i + 1) * n_terms]
+            for r, cols in per.items():
+                out[r] += cols @ coef
+        return out
+
+    def term_m(self, df: pd.DataFrame) -> np.ndarray:
+        return np.sum(list(self.terms(df).values()), axis=0) - self.center
+
+    def to_dict(self) -> dict:
+        """What a live implementation stores: feature scaling and the polynomial coefficients per function."""
+        n_terms = len(self.beta) // len(self._keys())
+        return {
+            "degree": self.degree,
+            "receptions": list(self.receptions),
+            "features": ["x = log F2/F1", "y = log F3/F2", "gap = fp_gap_db"],
+            "mean": self.mu.tolist(),
+            "std": self.sd.tolist(),
+            "clip": EDGE_CLIP,
+            "unit": "m at weight 1",
+            "coefficients": {
+                f"b{b}" + (f"/{r}" if r else ""): self.beta[i * n_terms : (i + 1) * n_terms].tolist()
+                for i, (b, r) in enumerate(self._keys())
+            },
+        }
+
+
+def add_edge_corrected(
+    samples: pd.DataFrame,
+    degree: int = 3,
+    receptions: Sequence[str] = RECEPTIONS,
+    share: bool = True,
+    group: str = "batch",
+    suffix: str = "edge",
+) -> pd.DataFrame:
+    """Add ``term_<suffix>_m`` and ``err_<suffix>_m = err_m - term``, cross-fitted: the model that corrects a
+    group (default a batch; any column works, e.g. the preamble) is fitted on all the *other* groups."""
+    labels = samples[group].astype(str).to_numpy()
+    if len(np.unique(labels)) < 2:
+        raise ValueError("a held-out correction needs at least two groups to learn from the others")
+    term = np.full(len(samples), np.nan)
+    for g in np.unique(labels):
+        test = labels == g
+        term[test] = EdgeModel(degree, receptions, share).fit(samples[~test]).term_m(samples[test])
+    samples[f"term_{suffix}_m"] = term
+    samples[f"err_{suffix}_m"] = samples["err_m"] - term
+    return samples
 
 
 # ------------------------------------------------------------------------------------ evaluation
@@ -398,24 +455,3 @@ def heldout_sigma(
         var.append(np.var(r - r.mean()))
         n.append(test.sum())
     return float(np.sqrt(np.average(var, weights=n)))
-
-
-def amplitude_vs_ppm(s: pd.DataFrame, width: float = 0.1, min_n: int = 2500, k: int = 3) -> pd.DataFrame:
-    """Peak-to-peak (mm) of the error-vs-ANSWER-phase curve in bins of the crystal offset.
-
-    The bin variable is the per-unit rolling median of ``clock_ppm`` (201 exchanges): the per-exchange one is
-    computed from the same timestamps as the range, so binning on it would select on the error itself.
-    """
-    ppm = (
-        s["clock_ppm"]
-        .groupby(s["unit"].to_numpy())
-        .transform(lambda v: v.rolling(201, center=True, min_periods=50).median())
-        .to_numpy()
-    )
-    rows = []
-    for lo in np.arange(np.floor(np.nanmin(ppm) / width) * width, np.nanmax(ppm), width):
-        m = (ppm >= lo) & (ppm < lo + width)
-        if m.sum() >= min_n:
-            p2p = 1e3 * curve_p2p(s["fp_phase"].to_numpy()[m], s["err_m"].to_numpy()[m], k)
-            rows.append({"ppm": lo + width / 2, "p2p_mm": p2p, "n": int(m.sum())})
-    return pd.DataFrame(rows, columns=["ppm", "p2p_mm", "n"])

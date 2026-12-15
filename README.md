@@ -59,7 +59,7 @@ lists all options. The server binds to `127.0.0.1:8000`.
 | Source | Radio control, calibration apply, swap | Notes |
 | --- | --- | --- |
 | `demo`, `replay` | no | no boards needed |
-| `tcp` | no | one trusted client, no auth; complete only up to ~14 Hz (v3 records are ~700 bytes on the 115200-baud UART) |
+| `tcp` | no | one trusted client, no auth; complete only up to ~14 Hz (v4 records are ~750 bytes on the 115200-baud UART) |
 | `serial` | no | one board |
 | `dual-serial` | **yes** | the full-featured mode; carries every sample |
 
@@ -70,7 +70,7 @@ plus uncertainty/note. `residual = corrected_m − expected_m` (positive = overe
 prior affects later samples only. Rolling bias/spread use the last 20 residuals and reset on a new prior.
 
 **Plots.** Each plot picks raw/corrected/expected distance and residual/bias/spread (plus RX power,
-first-path power and gap in dB), with auto or manual axes. **Pause view**, **Last N samples** and plot
+first-path power and gap in dB; the powers need record v4, the gap works for every record), with auto or manual axes. **Pause view**, **Last N samples** and plot
 size only change the display. Optional live **spectrogram** and **autocorrelation** panels run in the
 browser. Display preferences persist per browser; **Reset display** restores defaults.
 
@@ -128,8 +128,8 @@ data/loss_probe/                         `make probe-loss` outputs
 - Default ranging period is 1 s; the host allows up to 50 Hz (≥97 % yield on USB). ESP32/TCP is complete only to ~14 Hz.
 - Only the current initiator emits range telemetry.
 - Priors are in memory and reset on host restart (revisions are saved while recording).
-- Recordings keep parsed range records, not raw debug bytes or upstream losses. Record v3 adds a boot id per board and the control ACK reports the firmware build (`fw`), both stored in `radio.ndjson`.
-- **Flash both boards with the same firmware** (`make stm-flash` does): the REPORT frame carries a v3 extension, and a pair of different firmware versions measures nothing.
+- Recordings keep parsed range records, not raw debug bytes or upstream losses. Record v3 added a boot id per board and the control ACK reports the firmware build (`fw`), both stored in `radio.ndjson`.
+- **Flash both boards with the same firmware** (`make stm-flash` does): the REPORT frame carries the responder's diagnostics in a versioned extension, and a pair of different firmware versions records none of them (the range itself still works).
 - The ESP32 bridge accepts one unauthenticated client: trusted lab network only.
 - Random-jitter timing and `ROLE` swapping are implemented and unit-tested; validate them on hardware before relying on them.
 

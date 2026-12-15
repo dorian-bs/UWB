@@ -29,6 +29,7 @@ static void pack_rxq(uint8_t *p, const qorvo_rxq_t *q)
     put32(p + 8, q->f1);
     put32(p + 12, q->f2);
     put32(p + 16, q->f3);
+    p[20] = q->dgc;
 }
 
 static void unpack_rxq(const uint8_t *p, qorvo_rxq_t *q)
@@ -39,6 +40,7 @@ static void unpack_rxq(const uint8_t *p, qorvo_rxq_t *q)
     q->f1 = get32(p + 8);
     q->f2 = get32(p + 12);
     q->f3 = get32(p + 16);
+    q->dgc = p[20];
 }
 
 void qorvo_report_ext_pack(uint8_t *out, const qorvo_report_ext_t *ext)
@@ -46,7 +48,7 @@ void qorvo_report_ext_pack(uint8_t *out, const qorvo_report_ext_t *ext)
     out[0] = (uint8_t)QORVO_REPORT_EXT_VERSION;
     put16(out + 1, (uint16_t)ext->temp_cdeg);
     pack_rxq(out + 3, &ext->poll);
-    pack_rxq(out + 23, &ext->fin);
+    pack_rxq(out + 3U + QORVO_RXQ_WIRE_LEN, &ext->fin);
 }
 
 bool qorvo_report_ext_unpack(const uint8_t *in, size_t len, qorvo_report_ext_t *ext)
@@ -54,8 +56,8 @@ bool qorvo_report_ext_unpack(const uint8_t *in, size_t len, qorvo_report_ext_t *
     if (len < QORVO_REPORT_EXT_LEN || in[0] != QORVO_REPORT_EXT_VERSION) return false;
     ext->temp_cdeg = (int16_t)get16(in + 1);
     unpack_rxq(in + 3, &ext->poll);
-    unpack_rxq(in + 23, &ext->fin);
-    return true;
+    unpack_rxq(in + 3U + QORVO_RXQ_WIRE_LEN, &ext->fin);
+    return ext->poll.dgc <= QORVO_DGC_MAX && ext->fin.dgc <= QORVO_DGC_MAX;
 }
 
 int16_t qorvo_celsius_to_cdeg(float celsius)
@@ -84,9 +86,9 @@ static int rxq_json(char *buf, size_t cap, const char *prefix, const qorvo_rxq_t
 {
     return snprintf(buf, cap,
                     ",\"%sfp_index\":%u,\"%saccum\":%u,\"%spower\":%" PRIu32 ",\"%sf1\":%" PRIu32
-                    ",\"%sf2\":%" PRIu32 ",\"%sf3\":%" PRIu32,
+                    ",\"%sf2\":%" PRIu32 ",\"%sf3\":%" PRIu32 ",\"%sdgc\":%u",
                     prefix, (unsigned)q->fp_index, prefix, (unsigned)q->accum_count, prefix, q->power,
-                    prefix, q->f1, prefix, q->f2, prefix, q->f3);
+                    prefix, q->f1, prefix, q->f2, prefix, q->f3, prefix, (unsigned)q->dgc);
 }
 
 int qorvo_format_range_json(char *buf, size_t cap, const qorvo_range_record_t *r)
@@ -97,12 +99,12 @@ int qorvo_format_range_json(char *buf, size_t cap, const qorvo_range_record_t *r
         "\"raw_m\":%.4f,\"corrected_m\":%.4f,\"valid\":true,\"radio_revision\":%" PRIu32 ","
         "\"ipatov_power\":%" PRIu32 ",\"ipatov_f1\":%" PRIu32 ",\"ipatov_f2\":%" PRIu32
         ",\"ipatov_f3\":%" PRIu32 ",\"ipatov_fp_index\":%u,\"ipatov_accum_count\":%u,"
-        "\"cia_diag1\":%" PRIu32 ",\"ra_dtu\":%" PRIu32 ",\"rb_dtu\":%" PRIu32 ",\"da_dtu\":%" PRIu32
+        "\"ipatov_dgc\":%u,\"cia_diag1\":%" PRIu32 ",\"ra_dtu\":%" PRIu32 ",\"rb_dtu\":%" PRIu32 ",\"da_dtu\":%" PRIu32
         ",\"db_dtu\":%" PRIu32,
         QORVO_RECORD_VERSION, (unsigned)r->board, (unsigned)r->peer, r->seq, r->time_ms, r->raw_m,
         r->corrected_m, r->radio_revision, r->answer.power, r->answer.f1, r->answer.f2, r->answer.f3,
-        (unsigned)r->answer.fp_index, (unsigned)r->answer.accum_count, r->cia_diag1, r->ra_dtu, r->rb_dtu,
-        r->da_dtu, r->db_dtu);
+        (unsigned)r->answer.fp_index, (unsigned)r->answer.accum_count, (unsigned)r->answer.dgc,
+        r->cia_diag1, r->ra_dtu, r->rb_dtu, r->da_dtu, r->db_dtu);
     if (n < 0 || (size_t)n >= cap) return -1;
     used = (size_t)n;
 

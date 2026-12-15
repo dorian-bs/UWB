@@ -894,6 +894,8 @@ static void qorvo_read_rxq(qorvo_rxq_t *q, uint32_t *cia_diag1)
     q->f1 = diag.ipatovF1;
     q->f2 = diag.ipatovF2;
     q->f3 = diag.ipatovF3;
+    /* The receiver's gain step for this frame; the diagnostics above are measured after it. */
+    q->dgc = dwt_get_dgcdecision();
     if (cia_diag1 != NULL) {
         *cia_diag1 = diag.ciaDiag1;
     }

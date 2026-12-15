@@ -19,7 +19,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from .analysis import METHODS, AnalysisRequest
 from .analysis_jobs import AnalysisService
 from .calibration import CalibrationApplyInput, CalibrationCapture, CalibrationInput
-from .core import RX_LEVEL_OFFSET_DB, LabState, SessionRecorder
+from .core import (
+    DGC_STEP_DB,
+    FIRST_PATH_SCALE,
+    RANGE_WIRE_FIELDS,
+    RX_LEVEL_OFFSET_DB,
+    RX_POWER_SHIFT,
+    LabState,
+    SessionRecorder,
+)
 from .experiments import BatchInput, BatchRunner, SweepInput, SweepRunner, sweep_plan
 from .radio import ControlError, ExchangeQuality, RadioConfig, RadioControl, SampleRate, SerialBoard
 from .sweep_analysis import analyse_sweep, list_sweeps
@@ -309,12 +317,14 @@ async def demo_source() -> AsyncIterator[str]:
         measured = true_distance + (0.03 if reverse else 0.0) + random.gauss(0, 0.025)
         measured += abs(random.gauss(0, 0.12)) if multipath else 0.0
         count = 128
+        gain_step = 1  # the receiver's gain step: the registers hold the level minus 6 dB per step
         rx_dbm = random.gauss(-80, 0.7)
         fp_dbm = rx_dbm - (random.uniform(7, 14) if multipath else random.uniform(1, 4))
-        fp_amplitude = math.sqrt(count**2 * 10 ** ((fp_dbm + RX_LEVEL_OFFSET_DB) / 10) / 3)
+        offset = RX_LEVEL_OFFSET_DB - DGC_STEP_DB * gain_step
+        fp_amplitude = FIRST_PATH_SCALE * math.sqrt(count**2 * 10 ** ((fp_dbm + offset) / 10) / 3)
         message = {
             "type": "range",
-            "v": 2,
+            "v": 4,
             "board": 2 if reverse else 1,
             "peer": 1 if reverse else 2,
             "seq": sequence,
@@ -322,12 +332,13 @@ async def demo_source() -> AsyncIterator[str]:
             "raw_m": measured,
             "corrected_m": measured,
             "valid": True,
-            "ipatov_power": int(count**2 / 2**21 * 10 ** ((rx_dbm + RX_LEVEL_OFFSET_DB) / 10)),
+            "ipatov_power": int(count**2 / 2**RX_POWER_SHIFT * 10 ** ((rx_dbm + offset) / 10)),
             "ipatov_f1": int(fp_amplitude),
             "ipatov_f2": int(fp_amplitude),
             "ipatov_f3": int(fp_amplitude),
             "ipatov_fp_index": 0,
             "ipatov_accum_count": count,
+            "ipatov_dgc": gain_step,
             "cia_diag1": 0,
         }
         yield json.dumps(message)
@@ -386,37 +397,8 @@ async def replay_source() -> AsyncIterator[str]:
             with path.open(encoding="utf-8") as replay:
                 for line in replay:
                     message = json.loads(line)
-                    compact = {
-                        key: message[key]
-                        for key in (
-                            "type",
-                            "v",
-                            "board",
-                            "peer",
-                            "seq",
-                            "time_ms",
-                            "raw_m",
-                            "corrected_m",
-                            "valid",
-                        )
-                    }
-                    if "radio_revision" in message:
-                        compact["radio_revision"] = message["radio_revision"]
-                    for optional_key in (
-                        "ipatov_power",
-                        "ipatov_f1",
-                        "ipatov_f2",
-                        "ipatov_f3",
-                        "ipatov_fp_index",
-                        "ipatov_accum_count",
-                        "cia_diag1",
-                        "ra_dtu",
-                        "rb_dtu",
-                        "da_dtu",
-                        "db_dtu",
-                    ):
-                        if optional_key in message:
-                            compact[optional_key] = message[optional_key]
+                    # The recorded line also holds host-derived fields that would exceed the line limit.
+                    compact = {key: message[key] for key in RANGE_WIRE_FIELDS if key in message}
                     yield json.dumps(compact)
                     await asyncio.sleep(float(os.getenv("UWB_REPLAY_INTERVAL", "0.2")))
     finally:
