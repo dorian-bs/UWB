@@ -292,7 +292,7 @@ function hardwareCalibrationView(status, capture) {
     ["tx_ant_dly", "rx_ant_dly"].some((key) => !Number.isInteger(boards[role].state[key])))) {
     return blocked("Update firmware on both boards to enable antenna-delay readback and apply.");
   }
-  if (status.experiment?.active) return blocked("Calibration is locked throughout an experiment.");
+  if (status.experiment?.active || status.sweep?.active) return blocked("Calibration is locked throughout an experiment.");
   const result = { canStart: !capture?.active, canApply: false, message: "Start a capture." };
   if (!capture?.id) return result;
   if (capture.phase === "applied") return {...result, message: "Delays applied. Capture again to validate."};
@@ -710,6 +710,7 @@ function startDashboard() {
     return body;
   }
   const experimentPanel = startExperimentPanel({request, showError, refreshStatus});
+  const sweepPanel = startSweepPanel({request, showError, refreshStatus});
   const analysisPanel = startAnalysisPanel({request, showError});
   async function refreshStatus() {
     try {
@@ -731,6 +732,7 @@ function startDashboard() {
       showError("error-message", status.last_error || "");
       updateRadioStatus(status);
       experimentPanel.update(status);
+      sweepPanel.update(status);
       analysisPanel.update(status);
       renderCalibration();
     } catch (error) {
@@ -746,7 +748,7 @@ function startDashboard() {
   }
   // Panel form values and open/closed state survive a page refresh (browser localStorage).
   const PANEL_KEY = "uwb-lab-panels-v1";
-  const PANEL_FORMS = ["radio-form", "calibration-form", "prior-form", "experiment-form"];
+  const PANEL_FORMS = ["radio-form", "calibration-form", "prior-form", "experiment-form", "sweep-form"];
   function readPanelStore() {
     try { return JSON.parse(localStorage.getItem(PANEL_KEY)) || {}; } catch { return {}; }
   }
@@ -811,8 +813,9 @@ function startDashboard() {
   function updateRadioStatus(status) {
     const radio = status.radio;
     const available = radioAvailable(radio);
-    byId("radio-fields").disabled = !available || radioSubmitting || status.experiment?.active || status.calibration?.active;
-    byId("radio-refresh").disabled = !available || radioSubmitting || status.experiment?.active || status.calibration?.active;
+    const batchBusy = status.experiment?.active || status.sweep?.active;
+    byId("radio-fields").disabled = !available || radioSubmitting || batchBusy || status.calibration?.active;
+    byId("radio-refresh").disabled = !available || radioSubmitting || batchBusy || status.calibration?.active;
     byId("observed-rate").textContent = `${formatAnalysisValue(status.observed_hz, "Hz")} samples/s` +
       (Number.isFinite(status.requested_hz) ? ` of ${status.requested_hz.toFixed(1)} requested` : "") +
       (Number.isFinite(status.exchange_success_pct) ? `; ${status.exchange_success_pct.toFixed(0)}% of exchange attempts succeed` : "");
@@ -822,7 +825,7 @@ function startDashboard() {
     byId("yield-unit").textContent = Number.isFinite(status.requested_hz)
       ? `/ ${status.requested_hz.toFixed(1)} Hz` : "Hz";
     const canSwap = (radio?.supported || status.source === "demo") && !radio?.busy && !directionSwapping &&
-      !status.experiment?.active && !status.calibration?.active && status.connected;
+      !batchBusy && !status.calibration?.active && status.connected;
     byId("direction-swap").disabled = !canSwap;
     byId("direction-state").textContent = status.direction
       ? `Direction: ${status.direction === "forward" ? "forward (initial TX board initiates)" : "reverse (initial RX board initiates)"}`

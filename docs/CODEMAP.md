@@ -58,7 +58,7 @@ Installed editable into `.venv`; edits apply without reinstall. Entry point `uwb
 | `app.py` | FastAPI app, module-level `runtime`, acquisition sources, all HTTP/WS routes | `Runtime` (state, `ingest()`, `status()`, direction swap, operation lock), `demo_source/tcp_source/serial_source/replay_source`, `acquisition_loop`, `dual_serial_acquisition`, route functions |
 | `core.py` | Parsing, priors, per-sample state, recording | `parse_range_line`, `parse_diag_line`, `derive_diagnostics` (RX/first-path power, gap), `make_prior`/`Prior`, `LabState` (rolling window, 300-sample buffer, `add_line`), `SessionRecorder` (manifest, telemetry/priors/radio ndjson), `write_json_atomic` |
 | `radio.py` | USB control of the boards and radio coordination | `RadioConfig` (validation), `SerialBoard` (framing, request-ID matching, ACKs), `RadioControl` (`apply`, `swap_roles`, `apply_calibration`, pause/set/verify/resume, rollback, `radio.ndjson` events), `SampleRate`, `ExchangeQuality` |
-| `experiments.py` | Host-scheduled batches | `BatchInput`, `BatchRunner` (run/interval state machine, direction swaps, manifests, `supervise()`), yield helpers |
+| `experiments.py` | Host-scheduled batches | `BatchInput`, `BatchRunner` (run/interval state machine, direction swaps, manifests, `supervise()`), `SweepInput`/`sweep_plan`/`SweepRunner` (one batch per radio-setting combination), yield helpers |
 | `analysis.py` | Request/result models and numerics | `AnalysisRequest`, `AnalysisResult` and friends, `describe`, `direction_metrics`, `distribution_fit` (+GMM), `pooled_power_spectrum` (Welch / Lomb-Scargle, spectrogram, ACF) |
 | `analysis_jobs.py` | Background analysis | `AnalysisService`: frozen file snapshots + hashes, one worker, one replaceable pending job, saved results (`ANALYSIS_VERSION = "noise-8"`) |
 | `calibration.py` | Antenna-delay assistant | `CalibrationCapture`: dual-USB capture, evaluation, apply, audit files |
@@ -87,7 +87,7 @@ No build step; scripts are plain globals served by explicit routes in `app.py` w
 | `index.html` | All panels and controls |
 | `app.css` | Styling |
 | `app.js` | Plot engine (`SERIES` definitions), WebSocket client, status/health, prior, recording, radio, calibration panels, preferences |
-| `experiments.js` | Experiment setup panel: payload building, swap spacing, countdown/progress, lock state |
+| `experiments.js` | Experiment setup panel: payload building, swap spacing, countdown/progress, lock state; exploratory-sweep panel (setting chips, plan summary, run order) |
 | `analysis.js` | Analysis setup, job submit/poll, result cards, batch comparison, preference validation/migration |
 | `spectrogram.js` | Live sliding-window non-uniform DFT spectrogram (client-side) |
 | `live_acf.js` | Live autocorrelation, pairs samples by sequence lag (client-side) |

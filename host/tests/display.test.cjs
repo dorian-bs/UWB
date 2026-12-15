@@ -382,7 +382,7 @@ test("dashboard wires hardware capture, server preview, apply and reset without 
     FormData: class { constructor(form) { return Object.entries(form.fields); } },
     WebSocket: class { constructor() { sockets.push(this); } },
     setInterval: (callback) => ticks.push(callback), setTimeout() {},
-    startExperimentPanel: () => ({update() {}}), startAnalysisPanel: () => ({update() {}}),
+    startExperimentPanel: () => ({update() {}}), startSweepPanel: () => ({update() {}}), startAnalysisPanel: () => ({update() {}}),
     formatAnalysisValue: require("../uwb_lab/static/analysis.js").formatAnalysisValue,
     chartTheme: () => ({text: "", grid: "", zero: "", series: {}}),
     ...require("../uwb_lab/static/spectrogram.js"), drawSpectrogram: () => null, performance: {now: () => 0},

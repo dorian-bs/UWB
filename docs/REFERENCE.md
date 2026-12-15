@@ -148,6 +148,7 @@ coordination returns 409.
 | `POST /api/direction/swap` | Swap initiator/responder (demo flips a flag) |
 | `POST /api/calibration/start`, `/stop`, `/apply` | Capture, stop, apply a completed capture by ID (no browser-supplied registers) |
 | `POST /api/experiments/start`, `/next`, `/stop` | Batch scheduling; `next` releases a run waiting under `manual_start` |
+| `POST /api/experiments/sweep` | Exploratory sweep: `{batch, channel[], preamble[], data_rate[], tx_power[], sampling_hz[], jitter_ms, shuffle}` runs one batch per combination (at most 200), applying the radio settings before each. `batch` supplies the timing and name prefix and must not use `manual_start`. A combination that fails is recorded and skipped; an operator stop, a disconnect or a radio error ends the sweep. Progress is `sweep` in `/api/status`; `/api/experiments/stop` stops it. Without the dual-serial source the radio step is skipped (demo) |
 | `GET /api/experiments`, `/api/experiments/{batch_id}` | Saved batches / run summaries |
 | `GET /api/analysis/methods` | Method catalogue and parameter schema |
 | `POST /api/analysis/jobs`, `GET /api/analysis/jobs/{job_id}` | Submit / poll analysis |
@@ -178,6 +179,7 @@ data/sessions/calibrations/<id>.json      intent, input samples, method, paramet
 - `intervals.ndjson`: samples outside a run, tagged with `phase`; excluded from run analysis.
 - Batch manifest: batch settings, prior, TX/RX radio config, per-run state, `direction`, `swaps`,
   `direction_summaries`, `direction_offset_m` (forward − reverse bias). Unfinished batches reopen as `interrupted`.
+  Batches started by a sweep also hold `sweep` (`sweep_id`, `index`, `total`) and are named `<name> [i/n] <settings>`.
 - Saved analysis JSON: recipe, source SHA-256, run states, prior revisions, `analysis_version`, library versions, seed.
 - Calibration file with status `applying` after a crash means unconfirmed, not success.
 - Replay uses compact range fields with the *current* prior; saved-batch analysis uses the recorded expected values.

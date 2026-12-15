@@ -96,17 +96,20 @@ function startExperimentPanel({ request, showError, refreshStatus }) {
     update(status) {
       const state = status.experiment;
       const locked = experimentLocked(state);
+      const sweeping = status.sweep?.active === true;
+      const busy = locked || sweeping;
       const calibrating = status.calibration?.active === true;
-      byId("experiment-fields").disabled = locked || submitting || calibrating;
-      byId("experiment-start").disabled = locked || submitting || status.recording ||
+      byId("experiment-fields").disabled = busy || submitting || calibrating;
+      byId("experiment-start").disabled = busy || submitting || status.recording ||
         !status.connected || !status.prior || status.radio?.busy === true || calibrating;
-      byId("experiment-stop").disabled = !locked;
+      byId("experiment-stop").disabled = !busy;
+      byId("experiment-stop").textContent = sweeping ? "Stop sweep" : "Stop batch";
       const waiting = locked && state.phase === "waiting";
       byId("experiment-next").hidden = !waiting;
       byId("experiment-next").disabled = !waiting;
       if (waiting) byId("experiment-next").textContent = `Start run ${state.run_index}/${state.run_count}`;
       for (const form of ["prior-form", "recording-form"]) {
-        byId(form).querySelectorAll("input,select,button").forEach((input) => { input.disabled = locked || calibrating; });
+        byId(form).querySelectorAll("input,select,button").forEach((input) => { input.disabled = busy || calibrating; });
       }
       const prior = locked ? state.prior : status.prior;
       byId("experiment-prior").textContent = prior
@@ -139,4 +142,214 @@ function startExperimentPanel({ request, showError, refreshStatus }) {
   };
 }
 
-if (typeof module !== "undefined") module.exports = { experimentPayload, experimentLocked, swapSpacing };
+// ---- Exploratory sweep: every combination of the ticked radio settings runs as one batch ----
+const SWEEP_FACTORS = [
+  {key: "channel", title: "Channel", options: [[5, "5"], [9, "9"]]},
+  {key: "preamble", title: "Preamble (symbols)", options: [64, 128, 256, 512, 1024].map((value) => [value, String(value)])},
+  {key: "data_rate", title: "Data rate", options: [[850, "850 kbps"], [6800, "6.8 Mbps"]]},
+  {key: "tx_power", title: "TX power", options: [
+    [0xFEFEFEFE, "max"], [0x9E9E9E9E, "-3 dB"], [0x85858585, "-6 dB"], [0x4A4A4A4A, "-9 dB"],
+    [0x3D3D3D3D, "-12 dB"], [0x48484848, "-15 dB"], [0x30303030, "-18 dB"]]},
+  {key: "sampling_hz", title: "Ranging rate", options: [1, 2, 5, 10, 20, 50].map((value) => [value, `${value} Hz`])},
+];
+const SWEEP_LIMIT = 200;
+const SWEEP_RADIO_SECONDS = 4; // pausing, reconfiguring and resuming both boards between combinations
+
+function sweepCount(selected) {
+  return SWEEP_FACTORS.reduce((count, factor) => count * (selected[factor.key]?.length || 0), 1);
+}
+
+// Seconds one combination takes: its batch (without direction-swap pauses) plus the radio change before it.
+function sweepBatchSeconds(batch) {
+  return batch.run_count * (batch.duration_s + batch.start_delay_s) + (batch.run_count - 1) * batch.interval_s;
+}
+
+function formatSweepDuration(seconds) {
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return seconds < 60 ? `${Math.round(seconds)} s` : `${minutes} min`;
+  return `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, "0")} min`;
+}
+
+// What the sweep form would start, or the reason it cannot: { count, seconds, error }.
+function sweepSummary(batch, selected) {
+  const empty = SWEEP_FACTORS.filter((factor) => !selected[factor.key]?.length).map((factor) => factor.title);
+  if (empty.length) return {error: `Tick at least one value for: ${empty.join(", ")}.`};
+  const count = sweepCount(selected);
+  if (count > SWEEP_LIMIT) return {error: `${count} combinations is too many; the limit is ${SWEEP_LIMIT}.`};
+  if (batch.manual_start) return {error: "Untick \"Start each run manually\": a sweep runs without anyone present."};
+  return {count, seconds: count * (sweepBatchSeconds(batch) + SWEEP_RADIO_SECONDS)};
+}
+
+function sweepPayload(batch, selected, jitterMs, shuffle) {
+  const jitter = Number(jitterMs);
+  if (!Number.isInteger(jitter) || jitter < 0) throw new Error("Invalid jitter");
+  const summary = sweepSummary(batch, selected);
+  if (summary.error) throw new Error(summary.error);
+  return {batch, ...Object.fromEntries(SWEEP_FACTORS.map((factor) => [factor.key, selected[factor.key]])),
+    jitter_ms: jitter, shuffle: shuffle === true};
+}
+
+// One row per planned combination: how far the sweep has got with it.
+function sweepRows(sweep) {
+  return (sweep.labels || []).map((label, index) => {
+    const result = sweep.results?.[index];
+    if (result) {
+      const state = result.outcome === "completed" ? "done" : result.outcome === "failed" ? "failed" : "stopped";
+      return {label, state, note: result.error || ""};
+    }
+    if (sweep.active && index === (sweep.results?.length || 0)) {
+      return {label, state: "running", note: sweep.step === "radio" ? "setting radio" : "recording"};
+    }
+    return {label, state: "pending", note: ""};
+  });
+}
+
+function sweepTimeLeft(sweep, experiment) {
+  const done = sweep.results?.length || 0;
+  const perCombination = sweepBatchSeconds(experiment) + SWEEP_RADIO_SECONDS;
+  const current = experiment.active ? experimentTotalRemaining(experiment) : perCombination;
+  return current + Math.max(0, sweep.total - done - 1) * perCombination;
+}
+
+// Combination chips pre-ticked to the boards' current settings (or common defaults without hardware).
+function sweepDefaults(state) {
+  const current = state
+    ? {channel: state.channel, preamble: state.preamble, data_rate: state.data_rate, tx_power: state.tx_power,
+      sampling_hz: 1000 / state.period_ms}
+    : {channel: 5, preamble: 128, data_rate: 850, tx_power: 0xFEFEFEFE, sampling_hz: 10};
+  return Object.fromEntries(SWEEP_FACTORS.map((factor) => {
+    const distance = ([value]) => Math.abs(value - current[factor.key]);
+    // Rates snap to the nearest preset; the other settings must match exactly or nothing is ticked.
+    const match = factor.key === "sampling_hz"
+      ? factor.options.reduce((best, option) => (distance(option) < distance(best) ? option : best))
+      : factor.options.find((option) => distance(option) === 0);
+    return [factor.key, match ? [match[0]] : []];
+  }));
+}
+
+function startSweepPanel({ request, showError, refreshStatus }) {
+  const byId = (id) => document.getElementById(id);
+  const form = byId("sweep-form");
+  let submitting = false;
+  let seeded = false;
+  let latest = null;
+  byId("sweep-factors").innerHTML = SWEEP_FACTORS.map((factor) => `
+    <div class="sweep-factor" role="group" aria-label="${factor.title}">
+      <div class="sweep-factor-head"><span>${factor.title}</span><button type="button" class="sweep-all" data-factor="${factor.key}">all</button></div>
+      <div class="chips">${factor.options.map(([value, text]) =>
+        `<label class="chip"><input type="checkbox" name="${factor.key}_${value}" data-factor="${factor.key}" value="${value}"><span>${text}</span></label>`).join("")}</div>
+    </div>`).join("");
+  const chips = (factor) => [...form.querySelectorAll(`input[data-factor="${factor}"]`)];
+  const selection = () => Object.fromEntries(SWEEP_FACTORS.map((factor) =>
+    [factor.key, chips(factor.key).filter((chip) => chip.checked).map((chip) => Number(chip.value))]));
+  const batchFields = () => experimentPayload(Object.fromEntries(new FormData(byId("experiment-form"))));
+
+  function tick(values) {
+    for (const factor of SWEEP_FACTORS) chips(factor.key).forEach((chip) => { chip.checked = values[factor.key].includes(Number(chip.value)); });
+  }
+  function showPlan() {
+    for (const button of form.querySelectorAll(".sweep-all")) {
+      button.textContent = chips(button.dataset.factor).every((chip) => chip.checked) ? "none" : "all";
+    }
+    let text = "", error = false;
+    try {
+      const picked = selection();
+      const summary = sweepSummary(batchFields(), picked);
+      const sizes = SWEEP_FACTORS.map((factor) => picked[factor.key].length).filter((size) => size > 0);
+      if (summary.error) { text = summary.error; error = true; } else if (!latest?.connected) {
+        text = "Waiting for a connected source."; error = true;
+      } else if (!latest?.prior) {
+        text = "Set a geometry prior above first."; error = true;
+      } else {
+        text = `${sizes.join(" × ")} = ${summary.count} ${summary.count === 1 ? "combination" : "combinations"} · ` +
+          `about ${formatSweepDuration(summary.seconds)} in total`;
+      }
+      byId("sweep-start").textContent = summary.count ? `Start sweep (${summary.count})` : "Start sweep";
+      byId("sweep-badge").textContent = summary.count ? String(summary.count) : "";
+      byId("sweep-badge").hidden = !summary.count;
+      byId("sweep-start").dataset.ready = String(!summary.error && Boolean(latest?.connected && latest?.prior));
+    } catch (problem) {
+      text = `Check the Batch settings above: ${problem.message}`; error = true;
+      byId("sweep-start").dataset.ready = "false";
+    }
+    const note = byId("sweep-summary");
+    note.textContent = text;
+    note.classList.toggle("warn", error);
+  }
+  form.addEventListener("input", showPlan);
+  byId("experiment-form").addEventListener("input", showPlan);
+  form.addEventListener("click", (event) => {
+    const button = event.target.closest?.(".sweep-all");
+    if (!button) return;
+    const all = !chips(button.dataset.factor).every((chip) => chip.checked);
+    chips(button.dataset.factor).forEach((chip) => { chip.checked = all; });
+    form.dispatchEvent(new Event("input", {bubbles: true}));
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    showError("sweep-error", "");
+    submitting = true;
+    byId("sweep-start").disabled = true;
+    try {
+      const payload = sweepPayload(batchFields(), selection(), form.elements.jitter_ms.value, form.elements.shuffle.checked);
+      await request("/api/experiments/sweep", {method: "POST", body: JSON.stringify(payload)});
+    } catch (error) { showError("sweep-error", error.message); }
+    finally { submitting = false; await refreshStatus(); }
+  });
+
+  function renderProgress(status) {
+    const sweep = status.sweep, experiment = status.experiment;
+    const show = Boolean(sweep.sweep_id) && sweep.total > 0;
+    byId("sweep-progress").hidden = !show;
+    const rows = show ? sweepRows(sweep) : [];
+    byId("sweep-order-panel").hidden = !show;
+    byId("sweep-order").replaceChildren(...rows.map((row, index) => {
+      const item = document.createElement("li");
+      item.dataset.state = row.state;
+      item.textContent = `${index + 1}. ${row.label}${row.note ? ` — ${row.note}` : ""}`;
+      if (row.state === "failed" && row.note) item.title = row.note;
+      return item;
+    }));
+    if (!show) return;
+    const done = sweep.results.length;
+    const current = sweep.active ? Math.min(done + 1, sweep.total) : done;
+    byId("sweep-progress-bar").max = sweep.total;
+    byId("sweep-progress-bar").value = done + (sweep.active && experiment.active ? (experiment.run_index - 1) / experiment.run_count : 0);
+    byId("sweep-progress-title").textContent = `Sweep: ${sweep.name}`;
+    const failed = rows.filter((row) => row.state === "failed").length;
+    byId("sweep-progress-state").textContent = sweep.active
+      ? `combination ${current}/${sweep.total} · ${sweep.labels[current - 1]}`
+      : `${sweep.outcome} · ${done}/${sweep.total} combinations${failed ? `, ${failed} failed` : ""}`;
+    byId("sweep-progress-timing").textContent = sweep.active
+      ? `${formatSweepDuration(sweepTimeLeft(sweep, experiment))} left · closing the browser does not stop the sweep`
+      : sweep.error || "";
+  }
+
+  return {
+    update(status) {
+      latest = status;
+      if (!seeded && (status.radio?.boards?.tx?.state || !status.radio?.supported)) {
+        seeded = true;
+        if (!chips("channel").some((chip) => chip.checked)) tick(sweepDefaults(status.radio?.boards?.tx?.state));
+      }
+      const busy = status.sweep?.active === true || status.experiment?.active === true;
+      byId("sweep-fields").disabled = busy || submitting || status.calibration?.active === true;
+      if (busy) {
+        byId("sweep-summary").textContent = status.sweep?.active ? "Sweep running; progress is shown above." : "A batch is running.";
+        byId("sweep-summary").classList.remove("warn");
+        byId("sweep-start").dataset.ready = "false";
+      } else showPlan();
+      byId("sweep-start").disabled = busy || submitting || status.recording || status.radio?.busy === true ||
+        status.calibration?.active === true || byId("sweep-start").dataset.ready !== "true";
+      renderProgress(status);
+      if (status.sweep?.error) showError("sweep-error", status.sweep.error);
+    },
+  };
+}
+
+if (typeof module !== "undefined") {
+  module.exports = {
+    experimentPayload, experimentLocked, swapSpacing, SWEEP_FACTORS, sweepCount, sweepSummary, sweepPayload,
+    sweepRows, sweepTimeLeft, sweepDefaults, formatSweepDuration,
+  };
+}

@@ -336,3 +336,157 @@ def test_swaps_per_run_must_be_odd_and_leave_five_seconds():
     for swaps, duration in ((2, 60), (7, 20)):
         with pytest.raises(ValidationError):
             BatchInput(duration_s=duration, swaps_per_run=swaps)
+
+
+def sweep_input(**changes):
+    from uwb_lab.experiments import BatchInput, SweepInput
+    from uwb_lab.radio import TX_POWER_PRESETS
+
+    values = {
+        "batch": BatchInput(name="Sweep", duration_s=10),
+        "channel": [5],
+        "preamble": [128],
+        "data_rate": [850],
+        "tx_power": [TX_POWER_PRESETS[0]],
+        "sampling_hz": [10],
+    }
+    return SweepInput(**(values | changes))
+
+
+def test_sweep_plan_covers_every_combination_once():
+    from uwb_lab.experiments import combination_label, sweep_plan
+    from uwb_lab.radio import TX_POWER_PRESETS
+
+    payload = sweep_input(
+        channel=[5, 9], preamble=[64, 128, 128], tx_power=TX_POWER_PRESETS[:2], sampling_hz=[1, 10]
+    )
+    plan = sweep_plan(payload)
+    assert len(plan) == 2 * 2 * 1 * 2 * 2
+    assert len({config.model_dump_json() for config in plan}) == len(plan)
+    assert combination_label(plan[0]) == "ch5 pre64 850k 0dB 1Hz"
+    assert {config.channel for config in plan} == {5, 9}
+
+
+def test_shuffled_sweep_runs_the_same_combinations():
+    from uwb_lab.experiments import sweep_plan
+
+    base = sweep_input(channel=[5, 9], preamble=[64, 128, 256], sampling_hz=[1, 2, 5])
+    shuffled = base.model_copy(update={"shuffle": True})
+    assert sorted(c.model_dump_json() for c in sweep_plan(shuffled)) == sorted(
+        c.model_dump_json() for c in sweep_plan(base)
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"channel": []},
+        {"channel": [7]},
+        {"preamble": [100]},
+        {"tx_power": [0x12345678]},
+        {"sampling_hz": [100]},
+        {"sampling_hz": [50], "jitter_ms": 15},
+        {
+            "preamble": [64, 128, 256, 512, 1024],
+            "sampling_hz": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            "channel": [5, 9],
+            "data_rate": [850, 6800],
+        },
+    ],
+)
+def test_sweep_rejects_unusable_selections(changes):
+    from uwb_lab.experiments import sweep_plan
+
+    with pytest.raises(ValueError):
+        sweep_plan(sweep_input(**changes))
+
+
+def test_sweep_cannot_wait_for_manual_starts():
+    from uwb_lab.experiments import BatchInput
+
+    with pytest.raises(ValidationError):
+        sweep_input(batch=BatchInput(manual_start=True))
+
+
+class FakeBatches:
+    def __init__(self, outcomes):
+        self.active = False
+        self.meta = None
+        self.outcomes = list(outcomes)
+        self.started = []
+
+    async def start(self, payload, info):
+        import asyncio
+
+        self.started.append((payload.name, info))
+        self.active = True
+        self.meta = {"batch_id": f"b{len(self.started)}", "outcome": None, "error": None}
+
+        async def finish():
+            await asyncio.sleep(0.01)
+            self.meta["outcome"] = self.outcomes.pop(0)
+            self.active = False
+
+        asyncio.create_task(finish())
+        return {"batch_id": self.meta["batch_id"]}
+
+
+def run_sweep(outcomes, payload, apply=None, stop_after=None):
+    import asyncio
+
+    from uwb_lab.experiments import SweepRunner, sweep_plan
+
+    batches = FakeBatches(outcomes)
+    applied = []
+
+    async def apply_radio(config):
+        applied.append(config.channel)
+        if apply:
+            await apply(config)
+
+    async def scenario():
+        sweep = SweepRunner(batches, apply_radio=apply_radio, start_batch=batches.start)
+        sweep.start(payload, sweep_plan(payload))
+        if stop_after is not None:
+            while len(batches.started) < stop_after:
+                await asyncio.sleep(0.005)
+            sweep.request_stop()
+            batches.outcomes[:] = ["stopped"]
+        await sweep.task
+        return sweep
+
+    return asyncio.run(scenario()), batches, applied
+
+
+def test_sweep_applies_each_combination_before_its_batch():
+    sweep, batches, applied = run_sweep(["completed"] * 3, sweep_input(preamble=[64, 128, 256]))
+    assert sweep.outcome == "completed" and not sweep.active
+    assert applied == [5, 5, 5]
+    names = [name for name, _ in batches.started]
+    assert names[0] == "Sweep [1/3] ch5 pre64 850k 0dB 10Hz"
+    assert [info["index"] for _, info in batches.started] == [1, 2, 3]
+    assert len({info["sweep_id"] for _, info in batches.started}) == 1
+    assert [r["outcome"] for r in sweep.status()["results"]] == ["completed"] * 3
+
+
+def test_failed_combination_does_not_end_the_sweep():
+    sweep, _, _ = run_sweep(["failed", "completed"], sweep_input(preamble=[64, 128]))
+    assert sweep.outcome == "completed"
+    assert [r["outcome"] for r in sweep.results] == ["failed", "completed"]
+
+
+def test_stopping_during_a_batch_skips_the_rest():
+    sweep, batches, _ = run_sweep(["completed"] * 3, sweep_input(preamble=[64, 128, 256]), stop_after=1)
+    assert sweep.outcome == "stopped"
+    assert len(batches.started) == 1
+
+
+def test_radio_failure_ends_the_sweep_with_its_reason():
+    from uwb_lab.radio import ControlError
+
+    async def refuse(config):
+        raise ControlError("readback mismatch")
+
+    sweep, batches, _ = run_sweep([], sweep_input(preamble=[64, 128]), apply=refuse)
+    assert sweep.outcome == "failed" and "readback mismatch" in sweep.error
+    assert batches.started == []

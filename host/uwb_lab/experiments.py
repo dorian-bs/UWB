@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import math
+import random
 import re
 import time
 import uuid
@@ -15,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .analysis import Moments
 from .core import Prior, SessionRecorder, utc_now, write_json_atomic
-from .radio import ControlError
+from .radio import TX_POWER_PRESETS, ControlError, RadioConfig
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +127,7 @@ class BatchRunner:
         source: str,
         prior: Prior,
         radio_snapshot: dict[str, Any] | None,
+        sweep: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if self.active or self.recorder.active:
             raise ValueError("Another batch or recording is active")
@@ -143,6 +146,7 @@ class BatchRunner:
             "start_direction": self.direction() if self.direction else None,
             "outcome": "running",
             "error": None,
+            **({"sweep": sweep} if sweep else {}),
             "runs": [
                 {"run_id": f"run-{index + 1:04d}", "state": "planned", "session": None}
                 for index in range(payload.run_count)
@@ -491,3 +495,162 @@ class BatchRunner:
         return sorted(
             batches, key=lambda batch: (batch.get("started_at") or "", batch["batch_id"]), reverse=True
         )
+
+
+MAX_SWEEP_COMBINATIONS = 200
+SWEEP_POLL_S = 0.25
+
+
+class SweepInput(BaseModel):
+    """Every combination of the listed radio settings runs as one batch, back to back.
+
+    Run length, run count, interval and the other timing fields come from `batch`; its name is the prefix
+    of every batch name.
+    """
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    batch: BatchInput = Field(default_factory=BatchInput)
+    channel: list[int] = Field(min_length=1)
+    preamble: list[int] = Field(min_length=1)
+    data_rate: list[int] = Field(min_length=1)
+    tx_power: list[int] = Field(min_length=1)
+    sampling_hz: list[float] = Field(min_length=1)
+    jitter_ms: int = Field(default=0, ge=0, strict=True)
+    shuffle: bool = False
+
+    @model_validator(mode="after")
+    def _check_batch(self) -> SweepInput:
+        if self.batch.manual_start:
+            raise ValueError("A sweep cannot wait for a manual start before every run")
+        return self
+
+
+def combination_label(config: RadioConfig) -> str:
+    power = TX_POWER_PRESETS.index(config.tx_power) * -3
+    rate = "6.8M" if config.data_rate == 6800 else f"{config.data_rate}k"
+    return f"ch{config.channel} pre{config.preamble} {rate} {power}dB {config.sampling_hz:g}Hz"
+
+
+def sweep_plan(payload: SweepInput) -> list[RadioConfig]:
+    """The validated radio configurations of a sweep, duplicates removed, in run order."""
+    axes = [
+        list(dict.fromkeys(values))
+        for values in (
+            payload.channel,
+            payload.preamble,
+            payload.data_rate,
+            payload.tx_power,
+            payload.sampling_hz,
+        )
+    ]
+    total = math.prod(len(values) for values in axes)
+    if total > MAX_SWEEP_COMBINATIONS:
+        raise ValueError(f"{total} combinations; a sweep is limited to {MAX_SWEEP_COMBINATIONS}")
+    plan = [
+        RadioConfig(
+            channel=channel,
+            preamble=preamble,
+            data_rate=data_rate,
+            tx_power=tx_power,
+            sampling_hz=sampling_hz,
+            jitter_ms=payload.jitter_ms,
+        )
+        for channel, preamble, data_rate, tx_power, sampling_hz in itertools.product(*axes)
+    ]
+    if payload.shuffle:
+        random.shuffle(plan)
+    return plan
+
+
+class SweepRunner:
+    """Runs one batch per radio configuration, applying each configuration first."""
+
+    def __init__(
+        self,
+        batches: BatchRunner,
+        *,
+        apply_radio: Callable[[RadioConfig], Awaitable[Any]],
+        start_batch: Callable[[BatchInput, dict[str, Any]], Awaitable[Any]],
+    ) -> None:
+        self.batches = batches
+        self.apply_radio = apply_radio
+        self.start_batch = start_batch
+        self.active = False
+        self.task: asyncio.Task[None] | None = None
+        self.sweep_id: str | None = None
+        self.name = ""
+        self.labels: list[str] = []
+        self.results: list[dict[str, Any]] = []
+        self.step = "idle"
+        self.outcome: str | None = None
+        self.error: str | None = None
+        self.stop_requested = False
+
+    def start(self, payload: SweepInput, plan: list[RadioConfig]) -> dict[str, Any]:
+        if self.active:
+            raise ValueError("A sweep is already running")
+        self.sweep_id = uuid.uuid4().hex
+        self.name = payload.batch.name
+        self.labels = [combination_label(config) for config in plan]
+        self.results = []
+        self.outcome = self.error = None
+        self.stop_requested = False
+        self.active = True
+        self.step = "radio"
+        self.task = asyncio.create_task(self._run(payload, plan))
+        return self.status()
+
+    def request_stop(self) -> None:
+        if self.active:
+            self.stop_requested = True
+
+    async def _run(self, payload: SweepInput, plan: list[RadioConfig]) -> None:
+        outcome, error = "completed", None
+        try:
+            for index, config in enumerate(plan):
+                if self.stop_requested:
+                    outcome = "stopped"
+                    break
+                self.step = "radio"
+                await self.apply_radio(config)
+                if self.stop_requested:
+                    outcome = "stopped"
+                    break
+                self.step = "batch"
+                prefix = f"[{index + 1}/{len(plan)}] {self.labels[index]}"
+                name = f"{payload.batch.name[: 80 - len(prefix) - 1]} {prefix}"
+                info = {"sweep_id": self.sweep_id, "index": index + 1, "total": len(plan)}
+                status = await self.start_batch(payload.batch.model_copy(update={"name": name}), info)
+                while self.batches.active:
+                    await asyncio.sleep(SWEEP_POLL_S)
+                batch = self.batches.meta or {}
+                result = {"batch_id": status["batch_id"], **{k: batch.get(k) for k in ("outcome", "error")}}
+                self.results.append(result)
+                # A combination that yields nothing (for example too weak a signal) must not end the sweep.
+                if batch.get("outcome") in ("stopped", "interrupted"):
+                    outcome, error = batch["outcome"], batch.get("error")
+                    break
+        except asyncio.CancelledError:
+            outcome, error = "interrupted", "Host shutdown"
+            raise
+        except Exception as exc:  # a background task must report, not die silently
+            logger.exception("Sweep failed")
+            outcome, error = "failed", getattr(exc, "detail", None) or str(exc)
+        finally:
+            self.outcome, self.error = outcome, error
+            self.active = False
+            self.step = "idle"
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "active": self.active,
+            "sweep_id": self.sweep_id,
+            "name": self.name,
+            "step": self.step,
+            "outcome": self.outcome,
+            "error": self.error,
+            "total": len(self.labels),
+            "labels": self.labels,
+            "results": self.results,
+        }

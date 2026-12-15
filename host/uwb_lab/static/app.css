@@ -184,6 +184,41 @@ summary.subsection::before { content: "▸"; font-size: 11px; transition: transf
 #prior-form > * { grid-column: 1 / -1; }
 #prior-form > #distance-fields, #prior-form > label:has(input[name="uncertainty_m"]) { grid-column: auto; }
 
+/* Exploratory sweep: combination chips, plan summary, run order */
+.sweep-badge { margin-left: auto; padding: 0 7px; border-radius: 9px; background: var(--green); color: #fff; font: 600 10.5px var(--mono); }
+#sweep-form { margin-top: 8px; }
+.sweep-factor { display: grid; gap: 4px; }
+.sweep-factor-head { display: flex; justify-content: space-between; align-items: baseline; color: var(--muted); font-size: 12px; }
+form .sweep-all { min-height: 0; padding: 0 4px; border: 0; background: none; color: var(--blue); font-size: 11px; }
+form .sweep-all:hover { background: none; text-decoration: underline; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.chip { position: relative; display: block; cursor: pointer; }
+.chip input { position: absolute; opacity: 0; width: 100%; height: 100%; inset: 0; margin: 0; cursor: pointer; }
+.chip span { display: block; padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--paper); color: var(--muted); font: 12px var(--mono); transition: background-color .12s, border-color .12s, color .12s; }
+.chip:hover span { border-color: var(--muted); color: var(--ink); }
+.chip input:checked + span { border-color: var(--green); background: var(--green); color: #fff; }
+.chip input:focus-visible + span { outline: 2px solid var(--blue); outline-offset: 2px; }
+.chip input:disabled + span { opacity: .5; cursor: not-allowed; }
+.sweep-extras { grid-template-columns: 1fr 1fr; align-items: end; gap: 8px; }
+.sweep-shuffle { min-height: 32px; }
+.sweep-summary { padding: 6px 8px; border-left: 3px solid var(--green); background: var(--paper); font: 12px var(--mono); color: var(--ink); overflow-wrap: anywhere; }
+.sweep-summary.warn { border-left-color: #e0a73a; }
+.sweep-order-panel { margin-top: 8px; }
+.sweep-order { max-height: 220px; margin: 6px 0 0; padding: 0; overflow-y: auto; list-style: none; font: 11.5px var(--mono); }
+.sweep-order li { padding: 2px 0 2px 18px; position: relative; color: var(--muted); }
+.sweep-order li::before { position: absolute; left: 2px; }
+.sweep-order li[data-state="pending"]::before { content: "○"; }
+.sweep-order li[data-state="running"] { color: var(--ink); font-weight: 600; }
+.sweep-order li[data-state="running"]::before { content: "●"; color: var(--blue); animation: sweep-pulse 1.2s ease-in-out infinite; }
+.sweep-order li[data-state="done"]::before { content: "✓"; color: #3ecf9f; }
+.sweep-order li[data-state="failed"]::before { content: "✕"; color: var(--red); }
+.sweep-order li[data-state="failed"] { color: #ff8a8f; }
+.sweep-order li[data-state="stopped"]::before { content: "■"; color: #e0a73a; }
+@keyframes sweep-pulse { 50% { opacity: .35; } }
+.sweep-progress { display: grid; gap: 4px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.sweep-progress-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; align-items: baseline; }
+.sweep-progress-head span { font: 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+
 /* ---------- 6. Info button (square "i" with hover/focus tooltip) ---------- */
 .info {
   position: relative; flex: none; display: inline-grid; place-items: center; width: 16px; height: 16px;

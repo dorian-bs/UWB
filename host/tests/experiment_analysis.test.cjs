@@ -2,7 +2,10 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const { experimentPayload, experimentLocked, swapSpacing } = require("../uwb_lab/static/experiments.js");
+const {
+  experimentPayload, experimentLocked, swapSpacing, sweepCount, sweepSummary, sweepPayload, sweepRows, sweepTimeLeft,
+  sweepDefaults, formatSweepDuration,
+} = require("../uwb_lab/static/experiments.js");
 const {
   resultMatches, chartBounds, validateAnalysisPreferences, directionComparison, formatAnalysisValue, analysisCardSummary,
   analysisSourceSummary, analysisLegendLabels, comparisonMetricRows, overlaySeries, colorWithAlpha,
@@ -623,4 +626,51 @@ test("experiment panel starts with swaps off without throwing", () => {
   );
   assert.equal(note.hidden, true);
   assert.equal(note.textContent, "");
+});
+
+const sweepBatch = {name: "S", notes: "", duration_s: 60, run_count: 5, interval_s: 5, start_delay_s: 0, manual_start: false, swaps_per_run: -1};
+
+test("sweep counts every combination and estimates its duration", () => {
+  const selected = {channel: [5, 9], preamble: [64, 128, 256], data_rate: [850], tx_power: [1, 2], sampling_hz: [10]};
+  assert.equal(sweepCount(selected), 12);
+  // 5 runs of 60 s with 4 intervals of 5 s, plus 4 s of radio changes, per combination
+  assert.deepEqual(sweepSummary(sweepBatch, selected), {count: 12, seconds: 12 * (320 + 4)});
+  assert.match(sweepSummary(sweepBatch, {...selected, preamble: []}).error, /Preamble/);
+  assert.match(sweepSummary(sweepBatch, {...selected, sampling_hz: Array(20).fill(1), preamble: Array(20).fill(1)}).error, /too many/);
+  assert.match(sweepSummary({...sweepBatch, manual_start: true}, selected).error, /manually/);
+});
+
+test("sweep payload carries the batch settings and the ticked values", () => {
+  const selected = {channel: [5], preamble: [128], data_rate: [850, 6800], tx_power: [0xFEFEFEFE], sampling_hz: [1, 10]};
+  const payload = sweepPayload(sweepBatch, selected, "2", true);
+  assert.deepEqual(payload, {batch: sweepBatch, ...selected, jitter_ms: 2, shuffle: true});
+  assert.throws(() => sweepPayload(sweepBatch, selected, "-1", false));
+  assert.throws(() => sweepPayload(sweepBatch, {...selected, channel: []}, "0", false));
+});
+
+test("sweep rows show done, failed, running and pending combinations", () => {
+  const sweep = {active: true, step: "batch", labels: ["a", "b", "c", "d"], total: 4,
+    results: [{outcome: "completed"}, {outcome: "failed", error: "No valid measurements in the run"}]};
+  assert.deepEqual(sweepRows(sweep).map((row) => row.state), ["done", "failed", "running", "pending"]);
+  assert.equal(sweepRows({...sweep, active: false}).at(-1).state, "pending");
+  assert.equal(sweepRows({...sweep, results: [{outcome: "stopped"}]})[0].state, "stopped");
+});
+
+test("sweep time left adds the combinations that have not started", () => {
+  const experiment = {active: false, run_count: 1, duration_s: 10, interval_s: 0, start_delay_s: 0};
+  const sweep = {total: 4, results: [{}]};
+  assert.equal(sweepTimeLeft(sweep, experiment), 3 * 14);
+  const running = {...experiment, active: true, phase: "recording", run_index: 1, remaining_s: 6};
+  assert.equal(sweepTimeLeft(sweep, running), 6 + 2 * 14);
+});
+
+test("sweep chips default to the current board settings", () => {
+  const state = {channel: 9, preamble: 256, data_rate: 6800, tx_power: 0x85858585, period_ms: 100};
+  assert.deepEqual(sweepDefaults(state), {channel: [9], preamble: [256], data_rate: [6800], tx_power: [0x85858585], sampling_hz: [10]});
+  assert.deepEqual(sweepDefaults({...state, tx_power: 0x12345678}).tx_power, []);
+  assert.deepEqual(sweepDefaults({...state, period_ms: 800}).sampling_hz, [1]);
+  assert.deepEqual(sweepDefaults(null).channel, [5]);
+  assert.equal(formatSweepDuration(45), "45 s");
+  assert.equal(formatSweepDuration(14 * 60), "14 min");
+  assert.equal(formatSweepDuration(2 * 3600 + 5 * 60), "2 h 05 min");
 });

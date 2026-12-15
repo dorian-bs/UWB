@@ -35,6 +35,11 @@
             <button id="experiment-stop" class="stop" type="button" disabled>Stop batch</button>
           </div>
         </div>
+        <div id="sweep-progress" class="sweep-progress" hidden>
+          <div class="sweep-progress-head"><strong id="sweep-progress-title">Sweep</strong><span id="sweep-progress-state" role="status"></span></div>
+          <progress id="sweep-progress-bar" max="1" value="0" aria-label="Completed sweep combinations"></progress>
+          <p id="sweep-progress-timing" class="plot-note"></p>
+        </div>
         <progress id="experiment-progress" max="1" value="0" aria-label="Completed experiment runs"></progress>
         <p id="experiment-timing" class="plot-note">Closing the browser does not stop a batch.</p>
         <p id="experiment-error" class="error" role="alert" hidden></p>
@@ -423,6 +428,26 @@
           <p id="experiment-prior" class="plot-note">Set a distance or position prior above. <button type="button" class="info" data-tip="Prior and radio settings are locked for the whole batch. Interval measurements are saved but excluded from run analysis." aria-label="Prior and radio settings are locked for the whole batch. Interval measurements are saved but excluded from run analysis.">i</button></p>
           <button id="experiment-start" type="submit">Start batch</button>
         </form>
+        </details>
+        <details id="sweep-panel" class="subpanel">
+        <summary class="subsection">Exploratory sweep<span id="sweep-badge" class="sweep-badge" hidden></span></summary>
+        <form id="sweep-form">
+          <p class="plot-note">Tick every setting you want to compare. Each combination runs as its own batch, back to back, using the run length, runs, interval and notes from <b>Batch</b> above.</p>
+          <fieldset id="sweep-fields" class="form-fields">
+            <div id="sweep-factors" class="form-fields"></div>
+            <div class="coordinate-row sweep-extras">
+              <label>Jitter ± (ms, 0 = off)<input name="jitter_ms" type="number" min="0" max="50" step="1" value="0"></label>
+              <label class="check sweep-shuffle"><input name="shuffle" type="checkbox">Shuffle order<button type="button" class="info" data-tip="Runs the combinations in random order instead of nested order, so slow drift (board warm-up, battery, people moving) is not mixed up with one setting. The order used is stored in every batch." aria-label="Runs the combinations in random order so slow drift is not mixed up with one setting.">i</button></label>
+            </div>
+          </fieldset>
+          <p id="sweep-summary" class="sweep-summary" role="status" aria-live="polite"></p>
+          <button id="sweep-start" type="submit">Start sweep</button>
+          <p id="sweep-error" class="error" role="alert" hidden></p>
+        </form>
+        <details id="sweep-order-panel" class="sweep-order-panel" hidden open>
+          <summary>Run order</summary>
+          <ol id="sweep-order" class="sweep-order"></ol>
+        </details>
         </details>
         </details>
       </section>

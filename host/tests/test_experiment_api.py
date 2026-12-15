@@ -154,3 +154,58 @@ def test_demo_direction_swap_tags_samples():
         assert runtime.state.sequence_gaps == 0
 
     asyncio.run(scenario())
+
+
+def sweep_request(**changes):
+    return {
+        "batch": {"name": "Sweep", "duration_s": 0.5, "run_count": 1, "interval_s": 0},
+        "channel": [5, 9],
+        "preamble": [128],
+        "data_rate": [850],
+        "tx_power": [0xFEFEFEFE],
+        "sampling_hz": [10],
+        **changes,
+    }
+
+
+def wait_for_sweep(client, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        sweep = client.get("/api/status").json()["sweep"]
+        if not sweep["active"]:
+            return sweep
+        time.sleep(0.1)
+    raise AssertionError("sweep did not finish")
+
+
+def test_sweep_runs_every_combination_and_locks_the_controls(client):
+    client.post("/api/prior", json={"distance_m": 2.0})
+    started = client.post("/api/experiments/sweep", json=sweep_request())
+    assert started.status_code == 200
+    assert started.json()["total"] == 2
+    assert client.post("/api/prior", json={"distance_m": 3.0}).status_code == 409
+    assert client.post("/api/experiments/start", json={}).status_code == 409
+    assert client.post("/api/experiments/sweep", json=sweep_request()).status_code == 409
+    sweep = wait_for_sweep(client)
+    assert sweep["outcome"] == "completed"
+    assert [result["outcome"] for result in sweep["results"]] == ["completed", "completed"]
+    batches = [client.get(f"/api/experiments/{r['batch_id']}").json() for r in sweep["results"]]
+    assert [batch["sweep"]["index"] for batch in batches] == [1, 2]
+    assert batches[0]["config"]["name"].startswith("Sweep [1/2] ch5 pre128")
+    assert client.post("/api/prior", json={"distance_m": 3.0}).status_code == 200
+
+
+def test_sweep_can_be_stopped_between_combinations(client):
+    client.post("/api/prior", json={"distance_m": 2.0})
+    batch = {"name": "Sweep", "duration_s": 30, "run_count": 1}
+    assert client.post("/api/experiments/sweep", json=sweep_request(batch=batch)).status_code == 200
+    assert client.post("/api/experiments/stop").status_code == 200
+    sweep = wait_for_sweep(client)
+    assert sweep["outcome"] == "stopped"
+    assert len(sweep["results"]) <= 1
+
+
+def test_sweep_requires_a_prior_and_valid_settings(client):
+    assert client.post("/api/experiments/sweep", json=sweep_request()).status_code == 409
+    assert client.post("/api/experiments/sweep", json=sweep_request(channel=[])).status_code == 422
+    assert client.post("/api/experiments/sweep", json=sweep_request(preamble=[100])).status_code == 422

@@ -20,7 +20,7 @@ from .analysis import METHODS, AnalysisRequest
 from .analysis_jobs import AnalysisService
 from .calibration import CalibrationApplyInput, CalibrationCapture, CalibrationInput
 from .core import RX_LEVEL_OFFSET_DB, LabState, SessionRecorder
-from .experiments import BatchInput, BatchRunner
+from .experiments import BatchInput, BatchRunner, SweepInput, SweepRunner, sweep_plan
 from .radio import ControlError, ExchangeQuality, RadioConfig, RadioControl, SampleRate, SerialBoard
 
 PACKAGE_DIR = Path(__file__).parent
@@ -54,6 +54,7 @@ class Runtime:
             direction=lambda: self.direction,
             swap=self.swap_direction,
         )
+        self.sweep = SweepRunner(self.experiments, apply_radio=self.apply_radio, start_batch=self.start_batch)
         self.analysis = AnalysisService(self.experiments)
         self.operation_lock = asyncio.Lock()
         self.experiment_task: asyncio.Task[None] | None = None
@@ -101,7 +102,7 @@ class Runtime:
     async def controls(self, *, batch: bool = False, calibration: bool = False) -> AsyncIterator[None]:
         if (
             self.operation_lock.locked()
-            or (self.experiments.active and not batch)
+            or ((self.experiments.active or self.sweep.active) and not batch)
             or (self.calibration.active and not calibration)
         ):
             raise HTTPException(status_code=409, detail="Experiment or configuration owns these controls")
@@ -132,6 +133,42 @@ class Runtime:
         else:
             self.demo_direction = "reverse" if self.demo_direction == "forward" else "forward"
         return self.direction
+
+    async def apply_radio(self, config: RadioConfig) -> None:
+        """Apply a sweep's settings to both boards; without hardware there is nothing to configure."""
+        if self.radio is not None:
+            await self.radio.apply(config)
+
+    async def start_batch(self, payload: BatchInput, sweep: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self.experiments.active or self.recorder.active:
+            raise HTTPException(status_code=409, detail="Another batch or recording is active")
+        if not self.connected or self.state.prior is None:
+            raise HTTPException(
+                status_code=409, detail="A connected source and configured prior are required"
+            )
+        if self.radio and self.radio.busy:
+            raise HTTPException(status_code=409, detail="Radio configuration is in progress")
+        if self.experiment_task is not None and not self.experiment_task.done():
+            self.experiment_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.experiment_task
+        if payload.swaps_per_run >= 0 and not self.can_swap:
+            raise HTTPException(
+                status_code=409, detail="Direction swapping needs the dual-serial hardware source"
+            )
+        try:
+            result = self.experiments.start(
+                payload,
+                source=self.source,
+                prior=self.state.prior,
+                radio_snapshot=self.radio.status() if self.radio else None,
+                sweep=sweep,
+            )
+        except OSError as error:
+            logger.exception("Cannot start experiment storage")
+            raise HTTPException(status_code=500, detail=str(error)) from error
+        self.experiment_task = asyncio.create_task(self.experiments.supervise())
+        return result
 
     async def ingest(self, line: str, received_at: float | None = None) -> None:
         sample = self.state.add_line(line)
@@ -248,6 +285,7 @@ class Runtime:
             "radio": radio,
             "direction": self.direction,
             "experiment": self.experiments.status(),
+            "sweep": self.sweep.status(),
             "calibration": self.calibration.status(),
         }
 
@@ -469,6 +507,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         except OSError as error:
             runtime.last_error = f"Shutdown recording failure: {error}"
             logger.exception("Cannot finalize experiment during shutdown")
+        runtime.sweep.request_stop()
+        if runtime.sweep.task is not None:
+            await bounded(runtime.sweep.task, "sweep")
         if runtime.experiment_task is not None:
             await bounded(runtime.experiment_task, "experiment")
         try:
@@ -667,34 +708,27 @@ async def stop_recording() -> dict[str, Any]:
 @app.post("/api/experiments/start")
 async def start_experiment(payload: BatchInput) -> dict[str, Any]:
     async with runtime.controls(batch=True):
-        if runtime.experiments.active or runtime.recorder.active:
-            raise HTTPException(status_code=409, detail="Another batch or recording is active")
+        if runtime.sweep.active:
+            raise HTTPException(status_code=409, detail="A sweep is running")
+        return await runtime.start_batch(payload)
+
+
+@app.post("/api/experiments/sweep")
+async def start_sweep(payload: SweepInput) -> dict[str, Any]:
+    try:
+        plan = sweep_plan(payload)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    async with runtime.controls(batch=True):
+        if runtime.sweep.active or runtime.experiments.active or runtime.recorder.active:
+            raise HTTPException(status_code=409, detail="Another sweep, batch or recording is active")
         if not runtime.connected or runtime.state.prior is None:
             raise HTTPException(
                 status_code=409, detail="A connected source and configured prior are required"
             )
         if runtime.radio and runtime.radio.busy:
             raise HTTPException(status_code=409, detail="Radio configuration is in progress")
-        if runtime.experiment_task is not None and not runtime.experiment_task.done():
-            runtime.experiment_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await runtime.experiment_task
-        if payload.swaps_per_run >= 0 and not runtime.can_swap:
-            raise HTTPException(
-                status_code=409, detail="Direction swapping needs the dual-serial hardware source"
-            )
-        try:
-            result = runtime.experiments.start(
-                payload,
-                source=runtime.source,
-                prior=runtime.state.prior,
-                radio_snapshot=runtime.radio.status() if runtime.radio else None,
-            )
-        except OSError as error:
-            logger.exception("Cannot start experiment storage")
-            raise HTTPException(status_code=500, detail=str(error)) from error
-        runtime.experiment_task = asyncio.create_task(runtime.experiments.supervise())
-        return result
+        return runtime.sweep.start(payload, plan)
 
 
 @app.post("/api/experiments/next")
@@ -712,6 +746,7 @@ async def start_next_run() -> dict[str, Any]:
 @app.post("/api/experiments/stop")
 async def stop_experiment() -> dict[str, Any]:
     async with runtime.controls(batch=True):
+        runtime.sweep.request_stop()
         try:
             runtime.experiments.stop("stopped", "Stopped by operator")
         except OSError as error:
