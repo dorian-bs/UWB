@@ -12,6 +12,7 @@ const {
   comparisonDeltaClass, comparisonMetricTiles, comparisonLegendLabels,
   plotBounds, logTicks, niceTicks, heatColor, drawAnalysisChart, spectrumComparison, formatMetric, spectrogramComparison, acfComparison,
 } = require("../uwb_lab/static/analysis.js");
+const {sweepRanking, sweepVerdict, sweepGrid, sweepSettingsText, formatSweepValue} = require("../uwb_lab/static/sweep_analysis.js");
 
 test("experiment inputs preserve duration, integer repetitions and interval", () => {
   assert.deepEqual(experimentPayload({
@@ -673,4 +674,74 @@ test("sweep chips default to the current board settings", () => {
   assert.equal(formatSweepDuration(45), "45 s");
   assert.equal(formatSweepDuration(14 * 60), "14 min");
   assert.equal(formatSweepDuration(2 * 3600 + 5 * 60), "2 h 05 min");
+});
+
+const SWEEP_METRICS = [
+  {key: "sigma_1s_mm", label: "1 s precision", unit: "mm", kind: "log", better: "low"},
+  {key: "bias_mm", label: "Bias", unit: "mm", kind: "linear", better: "zero"},
+  {key: "yield_pct", label: "Yield", unit: "%", kind: "linear", better: "high"},
+];
+const sweepRow = (index, preamble, power, sigma, bias, yieldPct, extra = {}) => ({
+  index, label: `pre${preamble} ${power}dB`, n: 100, rel_se: 0.02, sigma_1s_mm: sigma, bias_mm: bias, yield_pct: yieldPct,
+  settings: {preamble, tx_power_db: power}, ...extra,
+});
+const SWEEP_DATA = {
+  metrics: SWEEP_METRICS,
+  factors: [
+    {key: "preamble", title: "Preamble", levels: [{value: 128, label: "128"}, {value: 512, label: "512"}]},
+    {key: "tx_power_db", title: "TX power", levels: [{value: -12, label: "-12 dB"}, {value: 0, label: "0 dB"}]},
+  ],
+  combinations: [
+    sweepRow(1, 128, 0, 3.0, 2, 97), sweepRow(2, 128, -12, 3.03, -4, 90),
+    sweepRow(3, 512, 0, 4.5, 1, 97), sweepRow(4, 512, -12, 4.5, 3, 40),
+    sweepRow(5, 512, -18, null, null, 0, {n: 0, rel_se: null, settings: {preamble: 512, tx_power_db: -18}}),
+  ],
+  effects: {
+    sigma_1s_mm: [
+      {factor: "preamble", share: 0.9, span: 1.5, levels: []},
+      {factor: "tx_power_db", share: 0.05, span: 1.0, levels: []},
+    ],
+  },
+};
+
+test("sweep ranking orders by the metric's direction and flags combinations tied with the best", () => {
+  const [precision, bias, yieldPct] = SWEEP_METRICS;
+  const byPrecision = sweepRanking(SWEEP_DATA.combinations, precision);
+  assert.deepEqual(byPrecision.ranked.map((item) => item.row.index), [1, 2, 3, 4]);
+  assert.deepEqual(byPrecision.ranked.map((item) => item.tied), [false, true, false, false]);
+  assert.deepEqual(byPrecision.unranked.map((item) => item.row.index), [5]);
+  assert.deepEqual(sweepRanking(SWEEP_DATA.combinations, bias).ranked.map((item) => item.row.index), [3, 1, 4, 2]);
+  assert.equal(sweepRanking(SWEEP_DATA.combinations, bias).ranked.some((item) => item.tied), false);
+  assert.deepEqual(sweepRanking(SWEEP_DATA.combinations, yieldPct).ranked.map((item) => item.row.index).slice(0, 2), [1, 3]);
+  assert.equal(sweepRanking([], precision).best, null);
+});
+
+test("sweep verdict names the best combination, the lever and the spread", () => {
+  const verdict = sweepVerdict(SWEEP_DATA, SWEEP_METRICS[0]);
+  assert.equal(verdict.best.row.index, 1);
+  assert.equal(verdict.tied, 1);
+  assert.equal(verdict.lever.factor, "preamble");
+  assert.equal(verdict.spread, 1.5);
+  assert.equal(sweepSettingsText(SWEEP_DATA, verdict.best.row), "128 · 0 dB");
+  assert.equal(sweepSettingsText({factors: [], combinations: []}, {label: "ch5"}), "ch5");
+  assert.equal(sweepVerdict(SWEEP_DATA, SWEEP_METRICS[1]).spread, 7);
+});
+
+test("sweep grid averages the metric per pair of settings and colours by how good it is", () => {
+  const grid = sweepGrid(SWEEP_DATA, SWEEP_METRICS[0]);
+  assert.equal(grid.rowFactor.key, "preamble");
+  assert.equal(grid.columnFactor.key, "tx_power_db");
+  const values = grid.cells.flat().map((cell) => cell.value);
+  [3.03, 3.0, 4.5, 4.5].forEach((expected, index) => assert.ok(Math.abs(values[index] - expected) < 1e-9));
+  assert.ok(Math.abs(grid.lowScore - 3.0) < 1e-9 && Math.abs(grid.highScore - 4.5) < 1e-9);
+  assert.equal(sweepGrid({...SWEEP_DATA, factors: [SWEEP_DATA.factors[0]]}, SWEEP_METRICS[0]), null);
+});
+
+test("sweep values keep a sign on the bias and unit-sized precision", () => {
+  assert.equal(formatSweepValue(2.345, SWEEP_METRICS[0]), "2.35");
+  assert.equal(formatSweepValue(23.45, SWEEP_METRICS[0]), "23.4");
+  assert.equal(formatSweepValue(4, SWEEP_METRICS[1]), "+4.00");
+  assert.equal(formatSweepValue(-4, SWEEP_METRICS[1]), "-4.00");
+  assert.equal(formatSweepValue(null, SWEEP_METRICS[0]), "—");
+  assert.equal(formatSweepValue(96.94, SWEEP_METRICS[2]), "97");
 });

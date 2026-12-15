@@ -283,6 +283,35 @@
         <div id="run-comparison" class="table-scroll"></div>
       </section>
       </div>
+      <div id="sweep-analysis" class="plot-block" hidden>
+        <div class="plot-heading">
+          <h2>Sweep analysis</h2>
+          <span id="sweep-analysis-state" role="status"></span>
+        </div>
+        <section class="analysis-panel" aria-label="Sweep analysis workspace">
+          <div class="analysis-selection sweep-selection">
+            <label>Sweep<select id="sweep-select"></select></label>
+            <label>Residual source<select id="sweep-field"><option value="corrected_m">Corrected - expected</option><option value="raw_m">Raw - expected</option></select></label>
+            <button id="sweep-refresh" type="button">Refresh</button>
+          </div>
+          <div id="sweep-analysis-warnings"></div>
+          <dl id="sweep-verdict" class="analysis-metrics" aria-label="Sweep verdict" hidden></dl>
+          <div id="sweep-scoreboard-panel" hidden>
+            <h3 class="sweep-heading">Scoreboard</h3>
+            <p id="sweep-rank-note" class="plot-note"></p>
+            <div id="sweep-scoreboard"></div>
+          </div>
+          <div id="sweep-effects-panel" hidden>
+            <h3 class="sweep-heading">What moves it <button type="button" class="info" data-tip="One row per setting that varies, all on the same axis. Filled dots are the mean over the combinations at that level (green best, red worst), small dots are the individual combinations. The wider a row, the more that setting matters. With few combinations this is a pointer to what to test next, not proof." aria-label="One row per varying setting on a shared axis; the wider the row, the more the setting matters.">i</button></h3>
+            <div id="sweep-effects"></div>
+          </div>
+          <div id="sweep-grid-panel" hidden>
+            <h3 class="sweep-heading">Two settings together</h3>
+            <div id="sweep-grid" class="table-scroll"></div>
+          </div>
+          <p id="sweep-analysis-error" class="error" role="alert" hidden></p>
+        </section>
+      </div>
     </section>
 
     <aside id="experiment-controls" class="controls">
@@ -499,6 +528,7 @@
 
   <script src="/experiments.js"></script>
   <script src="/analysis.js"></script>
+  <script src="/sweep_analysis.js"></script>
   <script src="/spectrogram.js"></script>
   <script src="/live_acf.js"></script>
   <script src="/app.js"></script>

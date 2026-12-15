@@ -10,7 +10,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -22,6 +22,7 @@ from .calibration import CalibrationApplyInput, CalibrationCapture, CalibrationI
 from .core import RX_LEVEL_OFFSET_DB, LabState, SessionRecorder
 from .experiments import BatchInput, BatchRunner, SweepInput, SweepRunner, sweep_plan
 from .radio import ControlError, ExchangeQuality, RadioConfig, RadioControl, SampleRate, SerialBoard
+from .sweep_analysis import analyse_sweep, list_sweeps
 
 PACKAGE_DIR = Path(__file__).parent
 DATA_DIR = Path(os.getenv("UWB_DATA_DIR", PACKAGE_DIR.parent.parent / "data" / "sessions"))
@@ -554,6 +555,15 @@ async def experiment_javascript() -> FileResponse:
     )
 
 
+@app.get("/sweep_analysis.js")
+async def sweep_analysis_javascript() -> FileResponse:
+    return FileResponse(
+        PACKAGE_DIR / "static" / "sweep_analysis.js",
+        media_type="text/javascript",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/analysis.js")
 async def analysis_javascript() -> FileResponse:
     return FileResponse(
@@ -773,6 +783,33 @@ async def experiment(batch_id: str) -> dict[str, Any]:
     except (OSError, ValueError, KeyError) as error:
         logger.exception("Cannot read experiment")
         raise HTTPException(status_code=500, detail=f"Cannot read experiment: {error}") from error
+
+
+@app.get("/api/sweeps")
+async def sweeps() -> dict[str, Any]:
+    try:
+        return {"sweeps": list_sweeps(runtime.experiments.list_batches())}
+    except (OSError, ValueError, KeyError) as error:
+        logger.exception("Cannot read experiment archives")
+        raise HTTPException(status_code=500, detail=f"Cannot read experiment archives: {error}") from error
+
+
+@app.get("/api/sweeps/{sweep_id}/analysis")
+async def sweep_analysis(
+    sweep_id: str, field: Literal["raw_m", "corrected_m"] = "corrected_m"
+) -> dict[str, Any]:
+    try:
+        batches = [
+            b
+            for b in runtime.experiments.list_batches()
+            if (b.get("sweep") or {}).get("sweep_id") == sweep_id
+        ]
+        if not batches:
+            raise HTTPException(status_code=404, detail="Sweep not found")
+        return await asyncio.to_thread(analyse_sweep, batches, runtime.experiments.batch_path, field=field)
+    except (OSError, ValueError, KeyError) as error:
+        logger.exception("Cannot analyse sweep")
+        raise HTTPException(status_code=500, detail=f"Cannot analyse sweep: {error}") from error
 
 
 @app.websocket("/ws")

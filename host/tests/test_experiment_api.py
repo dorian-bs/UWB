@@ -9,7 +9,16 @@ import pytest
 
 @pytest.mark.parametrize(
     "path",
-    ["/", "/app.css", "/app.js", "/experiments.js", "/analysis.js", "/spectrogram.js", "/live_acf.js"],
+    [
+        "/",
+        "/app.css",
+        "/app.js",
+        "/experiments.js",
+        "/analysis.js",
+        "/sweep_analysis.js",
+        "/spectrogram.js",
+        "/live_acf.js",
+    ],
 )
 def test_dashboard_assets_are_not_cached_across_host_updates(client, path):
     response = client.get(path)

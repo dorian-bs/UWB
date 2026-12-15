@@ -60,6 +60,7 @@ Installed editable into `.venv`; edits apply without reinstall. Entry point `uwb
 | `radio.py` | USB control of the boards and radio coordination | `RadioConfig` (validation), `SerialBoard` (framing, request-ID matching, ACKs), `RadioControl` (`apply`, `swap_roles`, `apply_calibration`, pause/set/verify/resume, rollback, `radio.ndjson` events), `SampleRate`, `ExchangeQuality` |
 | `experiments.py` | Host-scheduled batches | `BatchInput`, `BatchRunner` (run/interval state machine, direction swaps, manifests, `supervise()`), `SweepInput`/`sweep_plan`/`SweepRunner` (one batch per radio-setting combination), yield helpers |
 | `analysis.py` | Request/result models and numerics | `AnalysisRequest`, `AnalysisResult` and friends, `describe`, `direction_metrics`, `distribution_fit` (+GMM), `pooled_power_spectrum` (Welch / Lomb-Scargle, spectrogram, ACF) |
+| `sweep_analysis.py` | Cross-combination comparison of a sweep | `list_sweeps`, `analyse_sweep` (per-batch metrics, cached per telemetry file; main effects), `combination_metrics`, `effective_samples` |
 | `analysis_jobs.py` | Background analysis | `AnalysisService`: frozen file snapshots + hashes, one worker, one replaceable pending job, saved results (`ANALYSIS_VERSION = "noise-8"`) |
 | `calibration.py` | Antenna-delay assistant | `CalibrationCapture`: dual-USB capture, evaluation, apply, audit files |
 | `loss_probe.py` | Sample-loss investigation CLI (`make probe-loss`) | Drives firmware `DIAG` flags over two USB ports |
@@ -89,6 +90,7 @@ No build step; scripts are plain globals served by explicit routes in `app.py` w
 | `app.js` | Plot engine (`SERIES` definitions), WebSocket client, status/health, prior, recording, radio, calibration panels, preferences |
 | `experiments.js` | Experiment setup panel: payload building, swap spacing, countdown/progress, lock state; exploratory-sweep panel (setting chips, plan summary, run order) |
 | `analysis.js` | Analysis setup, job submit/poll, result cards, batch comparison, preference validation/migration |
+| `sweep_analysis.js` | Sweep analysis panel: verdict tiles, scoreboard (click a column to rank), main-effect chart, two-setting grid; pure ranking/verdict/grid functions tested under Node |
 | `spectrogram.js` | Live sliding-window non-uniform DFT spectrogram (client-side) |
 | `live_acf.js` | Live autocorrelation, pairs samples by sequence lag (client-side) |
 
@@ -134,6 +136,7 @@ Run with `make test`. Fully hardware-free.
 | `test_app.py`, `test_cli.py` | Routes/smoke tests (TestClient, demo source), CLI argument rules |
 | `test_radio.py` | Fake boards: framing, ACK matching, coordination, rollback, swap, rate/quality |
 | `test_experiments.py`, `test_experiment_api.py` | Batch scheduling, directions, persistence, API |
+| `test_sweep_analysis.py` | Sweep metrics on synthetic archives with known σ, τ and bias; effects, empty combinations, warnings, routes |
 | `test_analysis.py`, `test_analysis_jobs.py` | Numerics, snapshots/hashes, worker behaviour |
 | `test_calibration.py` | Capture, evaluation, apply, audit |
 | `test_uwbnoise.py`, `test_loss_probe.py` | Notebook package (loader on a synthetic batch, physics, statistics, phase model, first-path phase tables and locks, contrasts, schedules), probe summaries |

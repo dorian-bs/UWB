@@ -219,6 +219,35 @@ form .sweep-all:hover { background: none; text-decoration: underline; }
 .sweep-progress-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; align-items: baseline; }
 .sweep-progress-head span { font: 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 
+/* Sweep analysis: verdict tiles, scoreboard, main-effect chart, two-setting grid */
+.sweep-selection { grid-template-columns: 3fr 2fr auto; align-items: end; }
+.sweep-heading { margin: 14px 0 2px; font-size: 13px; }
+.sweep-warning { margin: 6px 0 0; padding: 5px 8px; border-left: 3px solid #e0a73a; background: var(--paper); font-size: 12px; }
+#sweep-verdict .metric-tile { min-width: 0; }
+#sweep-verdict .metric-value { flex-wrap: wrap; white-space: normal; }
+#sweep-verdict .metric-value strong { font-size: 18px; }
+.sweep-table th.is-ranked, .sweep-table td.is-ranked { background: rgba(79, 179, 209, .08); }
+.sweep-table tr.is-best td { border-bottom-color: var(--green); font-weight: 600; }
+.sweep-table tr.is-best td:first-child, .sweep-table tr.is-tied td:first-child { box-shadow: inset 3px 0 0 var(--green); }
+.sweep-table tr.is-tied td:first-child { box-shadow: inset 3px 0 0 rgba(11, 143, 104, .4); }
+.sweep-table tr.is-empty td { color: var(--muted); }
+.sweep-table td.sweep-bar { background: linear-gradient(90deg, rgba(79, 179, 209, .3) var(--bar), transparent var(--bar)); }
+.sweep-table td { font-variant-numeric: tabular-nums; }
+form .sweep-rank-by, .sweep-rank-by { min-height: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.sweep-rank-by:hover { color: var(--blue); text-decoration: underline; }
+.sweep-effects-chart { width: 100%; max-width: 720px; height: auto; font-family: var(--sans); }
+.sweep-effect-title { fill: var(--ink); font-size: 12px; font-weight: 600; }
+.sweep-effect-share, .sweep-effect-label { fill: var(--muted); font-size: 10px; }
+.sweep-effect-span { stroke: var(--line); stroke-width: 3; stroke-linecap: round; }
+.sweep-effect-axis { stroke: var(--line); stroke-width: 1; }
+.sweep-effect-combo { fill: none; stroke: var(--muted); stroke-width: 1; opacity: .7; }
+.sweep-effect-level { stroke: var(--panel); stroke-width: 1.5; fill: var(--blue); }
+.sweep-effect-level--best { fill: var(--green); }
+.sweep-effect-level--worst { fill: var(--red); }
+.sweep-grid th:first-child { color: var(--muted); font-weight: 500; }
+.sweep-grid th { font-weight: 600; }
+.sweep-grid td { min-width: 64px; text-align: center; font: 12px var(--mono); }
+
 /* ---------- 6. Info button (square "i" with hover/focus tooltip) ---------- */
 .info {
   position: relative; flex: none; display: inline-grid; place-items: center; width: 16px; height: 16px;

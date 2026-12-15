@@ -70,6 +70,27 @@ and shown as an overlay and a B/A dB ratio; the grey band is the 95 % range from
 in mm². Spectrograms share one colour scale (each is dB over its own median: compares structure, not absolute
 power). The autocorrelation overlay tests each lag with `|ρB − ρA| > 1.96·sqrt(1/nA + 1/nB)`.
 
+### Sweep analysis
+
+The *Sweep analysis* panel compares the combinations of one sweep (`/api/sweeps/{id}/analysis`, closed runs
+only). Per combination, residuals are taken against the prior; each run, or stretch between direction swaps or
+prior changes, is centred on its own mean for the within-run figures.
+
+| Metric | Meaning |
+| --- | --- |
+| σ within run | pooled standard deviation inside runs: the noise of one reading |
+| **1 s precision** | σ × √(τ / observed rate): what one second of averaging leaves. τ is the integrated autocorrelation time (Geyer's initial positive sequence). It puts 1 Hz and 40 Hz combinations, correlated and white noise, and lossy links on one scale. It ignores bias and run-to-run drift, which averaging cannot remove |
+| RMSE, bias | total error against the prior, and its mean (signed) |
+| Run-to-run | standard deviation of the per-run mean residual: repeatability of the bias (needs ≥ 2 runs) |
+| Outliers | share of readings beyond 5 robust σ (1.4826 × MAD) from their stretch median |
+| Yield, RX power | recorded over expected samples; mean received power |
+
+Combinations whose ranking value differs from the best by less than 1.96 × the combined relative standard error
+(≈ 1/√(2·ESS), for the σ-type metrics) are shown as tied. The *main effect* of a setting is the share of the
+between-combination variation (sum of squares of log σ, or of the raw value for bias and yield) explained by its
+level means; with a handful of combinations it points at what to test next and is not a significance test. Bias
+and RMSE are only comparable when every combination had the same expected distance (the panel warns otherwise).
+
 ## Radio and sampling parameters
 
 The panel changes physical DW3000 settings on both boards. Noise and bias are measured outcomes, not settings.

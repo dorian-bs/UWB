@@ -712,6 +712,7 @@ function startDashboard() {
   const experimentPanel = startExperimentPanel({request, showError, refreshStatus});
   const sweepPanel = startSweepPanel({request, showError, refreshStatus});
   const analysisPanel = startAnalysisPanel({request, showError});
+  const sweepAnalysisPanel = startSweepAnalysisPanel({request, showError});
   async function refreshStatus() {
     try {
       const status = await request("/api/status");
@@ -734,6 +735,7 @@ function startDashboard() {
       experimentPanel.update(status);
       sweepPanel.update(status);
       analysisPanel.update(status);
+      sweepAnalysisPanel.update(status);
       renderCalibration();
     } catch (error) {
       byId("status-dot").classList.remove("connected");

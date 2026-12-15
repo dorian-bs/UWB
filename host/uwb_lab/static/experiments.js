@@ -150,7 +150,7 @@ const SWEEP_FACTORS = [
   {key: "tx_power", title: "TX power", options: [
     [0xFEFEFEFE, "max"], [0x9E9E9E9E, "-3 dB"], [0x85858585, "-6 dB"], [0x4A4A4A4A, "-9 dB"],
     [0x3D3D3D3D, "-12 dB"], [0x48484848, "-15 dB"], [0x30303030, "-18 dB"]]},
-  {key: "sampling_hz", title: "Ranging rate", options: [1, 2, 5, 10, 20, 50].map((value) => [value, `${value} Hz`])},
+  {key: "sampling_hz", title: "Ranging rate", options: [1, 2, 5, 10, 20, 40].map((value) => [value, `${value} Hz`])},
 ];
 const SWEEP_LIMIT = 200;
 const SWEEP_RADIO_SECONDS = 4; // pausing, reconfiguring and resuming both boards between combinations
